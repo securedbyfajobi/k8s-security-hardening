@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ServiceMonitor
+metadata:
+  name: kubernetes-security-metrics
+  namespace: monitoring
+spec:
+  selector:
+    matchLabels:
+      app: security-exporter
+  endpoints:
+  - port: metrics
+    interval: 30s
+    path: /metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kubernetes-security-alerts
+  namespace: monitoring
+spec:
+  groups:
+  - name: kubernetes-security
+    rules:
+    - alert: HighPrivilegedPods
+      expr: kube_pod_container_status_running{container=~".*privileged.*"} > 0
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: "Privileged pods detected"
+        description: "{{ $labels.pod }} is running with privileged access"
+
+    - alert: RootUserContainers
+      expr: kube_pod_spec_containers_image{image!~".*nonroot.*"} > 0
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Container running as root detected"
+        description: "Pod {{ $labels.pod }} may be running containers as root"

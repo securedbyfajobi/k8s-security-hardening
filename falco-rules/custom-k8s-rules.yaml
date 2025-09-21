@@ -1,0 +1,116 @@
+# Custom Falco Rules for Kubernetes Security
+# Detects suspicious activities in containerized environments
+
+- rule: Privileged Container Spawned
+  desc: Detect privileged containers being created
+  condition: >
+    container and
+    k8s_audit and
+    ka.verb=create and
+    ka.target.resource=pods and
+    ka.req.pod.containers.securityContext.privileged=true
+  output: >
+    Privileged container created (user=%ka.user.name verb=%ka.verb
+    pod=%ka.req.pod.name ns=%ka.target.namespace
+    image=%ka.req.pod.containers.image reason=%ka.reason.reason)
+  priority: WARNING
+  tags: [k8s_audit, container, security]
+
+- rule: Container Drift Detected
+  desc: Detect when a process not in a container image is launched
+  condition: >
+    spawned_process and
+    container and
+    not container_entrypoint and
+    not user_expected_terminal_shell_in_container_processes and
+    proc.pname exists and
+    not runc_writing_exec_fifo and
+    not runc_writing_var_lib_docker and
+    not user_container_drift_processes
+  output: >
+    Drift detected (user=%user.name user_loginuid=%user.loginuid command=%proc.cmdline
+    pid=%proc.pid ppid=%proc.ppid pcmdline=%proc.pcmdline gparent=%proc.aname[2]
+    ggparent=%proc.aname[3] gggparent=%proc.aname[4] container_id=%container.id
+    image=%container.image.repository)
+  priority: ERROR
+  tags: [container, drift]
+
+- rule: Suspicious Network Activity
+  desc: Detect outbound connections to suspicious destinations
+  condition: >
+    outbound and
+    fd.sip.name in (suspicious_domains) and
+    not proc.name in (allowed_network_processes)
+  output: >
+    Suspicious outbound connection (user=%user.name command=%proc.cmdline
+    connection=%fd.name proto=%fd.l4proto container_id=%container.id
+    image=%container.image.repository)
+  priority: WARNING
+  tags: [network, suspicious]
+
+- rule: K8s Secret Access
+  desc: Detect access to Kubernetes secrets
+  condition: >
+    k8s_audit and
+    ka.verb in (get, list) and
+    ka.target.resource=secrets and
+    not ka.user.name in (system:serviceaccount:kube-system:*)
+  output: >
+    K8s secret accessed (user=%ka.user.name verb=%ka.verb secret=%ka.target.name
+    ns=%ka.target.namespace reason=%ka.reason.reason)
+  priority: WARNING
+  tags: [k8s_audit, secrets]
+
+- rule: Pod Created with Host Network
+  desc: Detect pods created with host network access
+  condition: >
+    k8s_audit and
+    ka.verb=create and
+    ka.target.resource=pods and
+    ka.req.pod.host_network=true
+  output: >
+    Pod created with host network (user=%ka.user.name pod=%ka.req.pod.name
+    ns=%ka.target.namespace image=%ka.req.pod.containers.image
+    reason=%ka.reason.reason)
+  priority: ERROR
+  tags: [k8s_audit, network, host_network]
+
+- rule: Container Filesystem Write
+  desc: Detect writes to sensitive container filesystem locations
+  condition: >
+    open_write and
+    container and
+    fd.name startswith /etc/ and
+    not proc.name in (allowed_etc_writers)
+  output: >
+    Write to sensitive location (user=%user.name command=%proc.cmdline
+    file=%fd.name pid=%proc.pid container_id=%container.id
+    image=%container.image.repository)
+  priority: WARNING
+  tags: [filesystem, container]
+
+# Macro definitions
+- macro: suspicious_domains
+  condition: >
+    (fd.sip.name contains ".onion" or
+     fd.sip.name contains "tor2web" or
+     fd.sip.name contains "darkweb")
+
+- macro: allowed_network_processes
+  condition: >
+    (proc.name in (curl, wget, apt, yum, npm, pip))
+
+- macro: allowed_etc_writers
+  condition: >
+    (proc.name in (dpkg, rpm, yum, apt-get, systemd))
+
+- macro: user_container_drift_processes
+  condition: >
+    (proc.name in (sh, bash, dash, zsh))
+
+# List definitions
+- list: sensitive_mount_paths
+  items: [/proc, /sys, /dev, /host, /var/run/docker.sock]
+
+- list: package_managers
+  items: [dpkg, rpm, yum, apt, apt-get, pip, npm, gem]

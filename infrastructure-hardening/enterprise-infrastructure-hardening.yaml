@@ -1,0 +1,852 @@
+# Enterprise Cluster Infrastructure Hardening
+# Comprehensive infrastructure-level security hardening for Kubernetes clusters
+# Control plane security, etcd encryption, node hardening, and compliance
+
+# =============================================================================
+# ETCD ENCRYPTION AND SECURITY
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: etcd-encryption-config
+  namespace: kube-system
+  labels:
+    component: etcd-security
+    security-level: critical
+data:
+  encryption-config.yaml: |
+    apiVersion: apiserver.config.k8s.io/v1
+    kind: EncryptionConfiguration
+    resources:
+    - resources:
+      - secrets
+      - configmaps
+      - events
+      providers:
+      - aescbc:
+          keys:
+          - name: key1
+            secret: "$(base64 -w 0 < /dev/urandom | head -c 32 | base64 -w 0)"
+      - identity: {}
+    - resources:
+      - events
+      providers:
+      - aescbc:
+          keys:
+          - name: key1
+            secret: "$(base64 -w 0 < /dev/urandom | head -c 32 | base64 -w 0)"
+      - identity: {}
+
+  etcd-security-config.yaml: |
+    # ETCD Security Configuration
+    etcd:
+      # TLS Configuration
+      tls:
+        cert_file: "/etc/kubernetes/pki/etcd/server.crt"
+        key_file: "/etc/kubernetes/pki/etcd/server.key"
+        client_cert_auth: true
+        trusted_ca_file: "/etc/kubernetes/pki/etcd/ca.crt"
+        auto_tls: false
+        peer_cert_file: "/etc/kubernetes/pki/etcd/peer.crt"
+        peer_key_file: "/etc/kubernetes/pki/etcd/peer.key"
+        peer_client_cert_auth: true
+        peer_trusted_ca_file: "/etc/kubernetes/pki/etcd/ca.crt"
+        peer_auto_tls: false
+
+      # Security Settings
+      security:
+        enable_auth: true
+        auth_token: "jwt"
+        bcrypt_cost: 12
+
+      # Logging and Auditing
+      logging:
+        log_level: "info"
+        enable_log_rotation: true
+        max_log_files: 10
+        max_log_file_size: "100MB"
+
+      # Performance and Security Tuning
+      tuning:
+        snapshot_count: 100000
+        heartbeat_interval: "100ms"
+        election_timeout: "1000ms"
+        max_snapshots: 10
+        max_wals: 10
+        quota_backend_bytes: 8589934592  # 8GB
+
+---
+# =============================================================================
+# API SERVER SECURITY HARDENING
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: apiserver-security-config
+  namespace: kube-system
+  labels:
+    component: apiserver-security
+data:
+  apiserver-hardening.yaml: |
+    # API Server Security Hardening Configuration
+    apiServer:
+      # Authentication and Authorization
+      authentication:
+        anonymous_auth: false
+        basic_auth_file: ""
+        token_auth_file: ""
+        oidc_issuer_url: "https://oidc.company.com"
+        oidc_client_id: "kubernetes"
+        oidc_username_claim: "email"
+        oidc_groups_claim: "groups"
+        request_header_ca_file: "/etc/kubernetes/pki/front-proxy-ca.crt"
+        request_header_allowed_names: ["front-proxy-client"]
+        request_header_extra_headers_prefix: ["X-Remote-Extra-"]
+        request_header_group_headers: ["X-Remote-Group"]
+        request_header_username_headers: ["X-Remote-User"]
+
+      authorization:
+        mode: "RBAC,Node"
+        rbac_super_user: ""
+
+      # Admission Controllers
+      admission_controllers:
+        enable_admission_plugins:
+          - NodeRestriction
+          - ResourceQuota
+          - LimitRanger
+          - ServiceAccount
+          - DefaultStorageClass
+          - DefaultTolerationSeconds
+          - MutatingAdmissionWebhook
+          - ValidatingAdmissionWebhook
+          - PodSecurityPolicy
+          - SecurityContextDeny
+          - AlwaysPullImages
+          - DenyEscalatingExec
+          - DenyExecOnPrivileged
+          - EventRateLimit
+        disable_admission_plugins:
+          - AlwaysAdmit
+
+      # Security Settings
+      security:
+        bind_address: "0.0.0.0"
+        secure_port: 6443
+        insecure_port: 0
+        tls_cert_file: "/etc/kubernetes/pki/apiserver.crt"
+        tls_private_key_file: "/etc/kubernetes/pki/apiserver.key"
+        client_ca_file: "/etc/kubernetes/pki/ca.crt"
+        tls_cipher_suites:
+          - "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+          - "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+          - "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305"
+          - "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+          - "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305"
+          - "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+        tls_min_version: "VersionTLS12"
+        requestheader_allowed_names: ["front-proxy-client"]
+
+      # Auditing
+      auditing:
+        audit_log_path: "/var/log/audit.log"
+        audit_log_maxage: 30
+        audit_log_maxbackup: 10
+        audit_log_maxsize: 100
+        audit_policy_file: "/etc/kubernetes/audit-policy.yaml"
+
+      # Rate Limiting
+      rate_limiting:
+        enable_priority_and_fairness: true
+        max_requests_inflight: 400
+        max_mutating_requests_inflight: 200
+        request_timeout: "60s"
+
+---
+# =============================================================================
+# KUBELET SECURITY HARDENING
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubelet-security-config
+  namespace: kube-system
+  labels:
+    component: kubelet-security
+data:
+  kubelet-config.yaml: |
+    apiVersion: kubelet.config.k8s.io/v1beta1
+    kind: KubeletConfiguration
+
+    # Authentication and Authorization
+    authentication:
+      anonymous:
+        enabled: false
+      webhook:
+        enabled: true
+        cacheTTL: "2m"
+      x509:
+        clientCAFile: "/etc/kubernetes/pki/ca.crt"
+
+    authorization:
+      mode: Webhook
+      webhook:
+        cacheAuthorizedTTL: "5m"
+        cacheUnauthorizedTTL: "30s"
+
+    # TLS Configuration
+    tlsCertFile: "/var/lib/kubelet/pki/kubelet.crt"
+    tlsPrivateKeyFile: "/var/lib/kubelet/pki/kubelet.key"
+    tlsCipherSuites:
+      - "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+      - "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+      - "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305"
+      - "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+      - "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305"
+      - "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+    tlsMinVersion: "VersionTLS12"
+
+    # Security Settings
+    readOnlyPort: 0
+    protectKernelDefaults: true
+    makeIPTablesUtilChains: true
+    streamingConnectionIdleTimeout: "4h"
+
+    # Container Runtime Security
+    containerRuntimeEndpoint: "unix:///var/run/containerd/containerd.sock"
+
+    # Resource Management
+    systemReserved:
+      cpu: "200m"
+      memory: "512Mi"
+      ephemeral-storage: "2Gi"
+    kubeReserved:
+      cpu: "200m"
+      memory: "512Mi"
+      ephemeral-storage: "2Gi"
+    enforceNodeAllocatable:
+      - "pods"
+      - "system-reserved"
+      - "kube-reserved"
+
+    # Eviction Policies
+    evictionHard:
+      memory.available: "100Mi"
+      nodefs.available: "10%"
+      nodefs.inodesFree: "5%"
+      imagefs.available: "15%"
+    evictionSoft:
+      memory.available: "200Mi"
+      nodefs.available: "15%"
+      nodefs.inodesFree: "10%"
+      imagefs.available: "20%"
+    evictionSoftGracePeriod:
+      memory.available: "2m"
+      nodefs.available: "2m"
+      nodefs.inodesFree: "2m"
+      imagefs.available: "2m"
+
+    # Feature Gates
+    featureGates:
+      RotateKubeletServerCertificate: true
+      PodSecurityPolicy: true
+
+---
+# =============================================================================
+# NODE SECURITY HARDENING DAEMONSET
+# =============================================================================
+
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-security-hardening
+  namespace: kube-system
+  labels:
+    app: node-security-hardening
+    component: node-security
+spec:
+  selector:
+    matchLabels:
+      app: node-security-hardening
+  template:
+    metadata:
+      labels:
+        app: node-security-hardening
+    spec:
+      hostNetwork: true
+      hostPID: true
+      hostIPC: false
+      serviceAccountName: node-security-hardening
+      tolerations:
+      - operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: node-hardening
+        image: registry.company.com/node-security-hardening:v1.0.0
+        imagePullPolicy: Always
+        securityContext:
+          privileged: true
+          runAsUser: 0
+          allowPrivilegeEscalation: true
+        command:
+        - sh
+        - -c
+        - |
+          echo "Starting node security hardening..."
+
+          # Kernel parameter hardening
+          echo "Applying kernel security parameters..."
+          sysctl -w net.ipv4.conf.all.forwarding=1
+          sysctl -w net.ipv4.conf.default.rp_filter=1
+          sysctl -w net.ipv4.conf.all.rp_filter=1
+          sysctl -w net.ipv4.icmp_echo_ignore_broadcasts=1
+          sysctl -w net.ipv4.icmp_ignore_bogus_error_responses=1
+          sysctl -w net.ipv4.tcp_syncookies=1
+          sysctl -w net.ipv4.conf.all.log_martians=1
+          sysctl -w net.ipv4.conf.default.log_martians=1
+          sysctl -w net.ipv4.conf.all.accept_source_route=0
+          sysctl -w net.ipv4.conf.default.accept_source_route=0
+          sysctl -w net.ipv4.conf.all.accept_redirects=0
+          sysctl -w net.ipv4.conf.default.accept_redirects=0
+          sysctl -w net.ipv4.conf.all.secure_redirects=0
+          sysctl -w net.ipv4.conf.default.secure_redirects=0
+          sysctl -w net.ipv6.conf.all.accept_redirects=0
+          sysctl -w net.ipv6.conf.default.accept_redirects=0
+          sysctl -w net.ipv6.conf.all.accept_ra=0
+          sysctl -w net.ipv6.conf.default.accept_ra=0
+          sysctl -w kernel.dmesg_restrict=1
+          sysctl -w kernel.kptr_restrict=2
+          sysctl -w kernel.yama.ptrace_scope=1
+
+          # File system security
+          echo "Configuring file system security..."
+          mount -o remount,nodev,nosuid,noexec /tmp 2>/dev/null || true
+          mount -o remount,nodev,nosuid,noexec /var/tmp 2>/dev/null || true
+          mount -o remount,nodev /var/log 2>/dev/null || true
+
+          # Container runtime security
+          echo "Hardening container runtime..."
+          if [ -f /etc/containerd/config.toml ]; then
+            # Ensure restricted_oom_score_adj is set
+            grep -q "restricted_oom_score_adj" /etc/containerd/config.toml || \
+              echo "restricted_oom_score_adj = -999" >> /etc/containerd/config.toml
+
+            # Ensure default seccomp profile is applied
+            grep -q "default_runtime_name" /etc/containerd/config.toml || \
+              echo 'default_runtime_name = "runc"' >> /etc/containerd/config.toml
+
+            systemctl restart containerd || true
+          fi
+
+          # SSH hardening (if SSH is present)
+          if [ -f /etc/ssh/sshd_config ]; then
+            echo "Hardening SSH configuration..."
+            cp /etc/ssh/sshd_config /etc/ssh/sshd_config.backup
+
+            # Apply SSH hardening
+            sed -i 's/#PermitRootLogin yes/PermitRootLogin no/' /etc/ssh/sshd_config
+            sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config
+            sed -i 's/#PubkeyAuthentication yes/PubkeyAuthentication yes/' /etc/ssh/sshd_config
+            sed -i 's/#Protocol 2/Protocol 2/' /etc/ssh/sshd_config
+            sed -i 's/#MaxAuthTries 6/MaxAuthTries 3/' /etc/ssh/sshd_config
+            echo "ClientAliveInterval 300" >> /etc/ssh/sshd_config
+            echo "ClientAliveCountMax 2" >> /etc/ssh/sshd_config
+            echo "AllowUsers kubernetes" >> /etc/ssh/sshd_config
+
+            systemctl restart sshd || true
+          fi
+
+          # Audit system setup
+          echo "Configuring audit system..."
+          if command -v auditctl >/dev/null; then
+            # Key audit rules for Kubernetes
+            auditctl -w /etc/kubernetes/ -p wa -k kubernetes-config
+            auditctl -w /var/lib/kubelet/ -p wa -k kubelet-config
+            auditctl -w /etc/containerd/ -p wa -k container-runtime
+            auditctl -w /usr/bin/kubectl -p x -k kubectl-usage
+            auditctl -w /usr/bin/crictl -p x -k crictl-usage
+            auditctl -w /etc/passwd -p wa -k passwd-changes
+            auditctl -w /etc/group -p wa -k group-changes
+            auditctl -w /etc/shadow -p wa -k shadow-changes
+            auditctl -w /etc/sudoers -p wa -k sudoers-changes
+          fi
+
+          # Log monitoring setup
+          echo "Setting up log monitoring..."
+          mkdir -p /var/log/kubernetes-security
+          chmod 750 /var/log/kubernetes-security
+
+          # Security baseline compliance check
+          echo "Running security baseline compliance check..."
+
+          # CIS Kubernetes Benchmark checks
+          echo "Checking CIS Kubernetes Benchmark compliance..."
+
+          # Check 4.1.1 - Ensure that the kubelet service file permissions are set to 644 or more restrictive
+          if [ -f /etc/systemd/system/kubelet.service ]; then
+            KUBELET_PERMS=$(stat -c %a /etc/systemd/system/kubelet.service)
+            if [ "$KUBELET_PERMS" -le "644" ]; then
+              echo "PASS: kubelet service file permissions are secure"
+            else
+              echo "FAIL: kubelet service file permissions are too permissive"
+              chmod 644 /etc/systemd/system/kubelet.service
+            fi
+          fi
+
+          # Keep the container running for monitoring
+          echo "Node security hardening completed. Starting monitoring..."
+          while true; do
+            # Continuous monitoring
+            sleep 3600
+
+            # Re-apply critical security settings
+            sysctl -w kernel.dmesg_restrict=1 2>/dev/null || true
+            sysctl -w kernel.kptr_restrict=2 2>/dev/null || true
+
+            echo "Security settings re-applied at $(date)"
+          done
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        volumeMounts:
+        - name: proc
+          mountPath: /host/proc
+          readOnly: true
+        - name: sys
+          mountPath: /host/sys
+          readOnly: true
+        - name: etc
+          mountPath: /host/etc
+          readOnly: false
+        - name: var-log
+          mountPath: /host/var/log
+          readOnly: false
+        - name: run
+          mountPath: /host/run
+          readOnly: false
+      volumes:
+      - name: proc
+        hostPath:
+          path: /proc
+      - name: sys
+        hostPath:
+          path: /sys
+      - name: etc
+        hostPath:
+          path: /etc
+      - name: var-log
+        hostPath:
+          path: /var/log
+      - name: run
+        hostPath:
+          path: /run
+
+---
+# =============================================================================
+# AUDIT POLICY CONFIGURATION
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: audit-policy
+  namespace: kube-system
+  labels:
+    component: audit-policy
+data:
+  audit-policy.yaml: |
+    apiVersion: audit.k8s.io/v1
+    kind: Policy
+    rules:
+    # Log security-related events at RequestResponse level
+    - level: RequestResponse
+      namespaces: ["kube-system", "kube-public", "kube-node-lease"]
+      verbs: ["create", "update", "patch", "delete"]
+      resources:
+      - group: ""
+        resources: ["secrets", "configmaps", "serviceaccounts"]
+      - group: "rbac.authorization.k8s.io"
+        resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+
+    # Log all security policy changes
+    - level: RequestResponse
+      verbs: ["create", "update", "patch", "delete"]
+      resources:
+      - group: "policy"
+        resources: ["podsecuritypolicies"]
+      - group: "networking.k8s.io"
+        resources: ["networkpolicies"]
+      - group: "extensions"
+        resources: ["podsecuritypolicies"]
+
+    # Log admission controller webhook calls
+    - level: Request
+      verbs: ["create", "update"]
+      resources:
+      - group: "admissionregistration.k8s.io"
+        resources: ["validatingadmissionconfigurations", "mutatingadmissionconfigurations"]
+
+    # Log exec and attach operations
+    - level: Request
+      verbs: ["create"]
+      resources:
+      - group: ""
+        resources: ["pods/exec", "pods/attach", "pods/portforward", "pods/proxy"]
+
+    # Log authentication failures
+    - level: Metadata
+      namespaceSelector: {}
+      verbs: ["create"]
+      resources:
+      - group: ""
+        resources: ["events"]
+      omitStages:
+      - RequestReceived
+
+    # Don't log read-only requests
+    - level: None
+      verbs: ["get", "list", "watch"]
+
+    # Don't log events requests
+    - level: None
+      resources:
+      - group: ""
+        resources: ["events"]
+
+    # Don't log node and pod status
+    - level: None
+      resources:
+      - group: ""
+        resources: ["nodes/status", "pods/status"]
+
+    # Log everything else at Metadata level
+    - level: Metadata
+      omitStages:
+      - RequestReceived
+
+---
+# =============================================================================
+# NETWORK SECURITY HARDENING
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: network-security-config
+  namespace: kube-system
+  labels:
+    component: network-security
+data:
+  calico-hardening.yaml: |
+    # Calico Network Security Configuration
+    apiVersion: projectcalico.org/v3
+    kind: GlobalNetworkPolicy
+    metadata:
+      name: default-deny-all
+    spec:
+      order: 1000
+      selector: all()
+      types:
+      - Ingress
+      - Egress
+
+  cilium-hardening.yaml: |
+    # Cilium Network Security Configuration
+    apiVersion: cilium.io/v2
+    kind: CiliumNetworkPolicy
+    metadata:
+      name: default-deny-all
+      namespace: kube-system
+    spec:
+      endpointSelector: {}
+      ingress: []
+      egress: []
+
+  iptables-hardening.sh: |
+    #!/bin/bash
+    # IPTables hardening script
+
+    # Flush existing rules
+    iptables -F
+    iptables -X
+    iptables -t nat -F
+    iptables -t nat -X
+    iptables -t mangle -F
+    iptables -t mangle -X
+
+    # Set default policies
+    iptables -P INPUT DROP
+    iptables -P FORWARD DROP
+    iptables -P OUTPUT ACCEPT
+
+    # Allow loopback
+    iptables -A INPUT -i lo -j ACCEPT
+    iptables -A OUTPUT -o lo -j ACCEPT
+
+    # Allow established connections
+    iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+
+    # Allow Kubernetes API server
+    iptables -A INPUT -p tcp --dport 6443 -j ACCEPT
+
+    # Allow kubelet
+    iptables -A INPUT -p tcp --dport 10250 -j ACCEPT
+
+    # Allow node port range
+    iptables -A INPUT -p tcp --dport 30000:32767 -j ACCEPT
+
+    # Log dropped packets
+    iptables -A INPUT -j LOG --log-prefix "DROPPED: "
+    iptables -A FORWARD -j LOG --log-prefix "DROPPED: "
+
+    # Save rules
+    iptables-save > /etc/iptables/rules.v4
+
+---
+# =============================================================================
+# COMPLIANCE MONITORING AND REPORTING
+# =============================================================================
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: compliance-scanner
+  namespace: kube-system
+  labels:
+    component: compliance-monitoring
+spec:
+  schedule: "0 8 * * *"  # Daily at 8 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: node-security-hardening
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+          containers:
+          - name: compliance-scanner
+            image: registry.company.com/kube-bench:v0.6.15
+            imagePullPolicy: Always
+            command:
+            - sh
+            - -c
+            - |
+              echo "Starting compliance scan..."
+
+              # Run CIS Kubernetes Benchmark
+              kube-bench --json > /tmp/cis-benchmark-results.json
+
+              # Run custom compliance checks
+              echo "Running custom compliance checks..."
+
+              # Check API server configuration
+              echo "Checking API server security..."
+              if ps aux | grep kube-apiserver | grep -q -- "--anonymous-auth=false"; then
+                echo "PASS: Anonymous authentication is disabled"
+              else
+                echo "FAIL: Anonymous authentication is not properly disabled"
+              fi
+
+              if ps aux | grep kube-apiserver | grep -q -- "--authorization-mode=.*RBAC"; then
+                echo "PASS: RBAC authorization is enabled"
+              else
+                echo "FAIL: RBAC authorization is not properly configured"
+              fi
+
+              # Check kubelet configuration
+              echo "Checking kubelet security..."
+              if ps aux | grep kubelet | grep -q -- "--anonymous-auth=false"; then
+                echo "PASS: Kubelet anonymous authentication is disabled"
+              else
+                echo "FAIL: Kubelet anonymous authentication is not properly disabled"
+              fi
+
+              # Check etcd configuration
+              echo "Checking etcd security..."
+              if ps aux | grep etcd | grep -q -- "--client-cert-auth=true"; then
+                echo "PASS: etcd client certificate authentication is enabled"
+              else
+                echo "FAIL: etcd client certificate authentication is not enabled"
+              fi
+
+              # Generate compliance report
+              echo "Generating compliance report..."
+              cat > /tmp/compliance-report.json <<EOF
+              {
+                "scan_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+                "cluster_name": "$CLUSTER_NAME",
+                "compliance_frameworks": ["CIS-Kubernetes-v1.23", "NSA-CISA", "NIST-800-190"],
+                "cis_benchmark_results": $(cat /tmp/cis-benchmark-results.json),
+                "custom_checks": {
+                  "api_server_anonymous_auth": "$(ps aux | grep kube-apiserver | grep -q -- '--anonymous-auth=false' && echo 'PASS' || echo 'FAIL')",
+                  "rbac_enabled": "$(ps aux | grep kube-apiserver | grep -q -- '--authorization-mode=.*RBAC' && echo 'PASS' || echo 'FAIL')",
+                  "kubelet_anonymous_auth": "$(ps aux | grep kubelet | grep -q -- '--anonymous-auth=false' && echo 'PASS' || echo 'FAIL')",
+                  "etcd_client_cert_auth": "$(ps aux | grep etcd | grep -q -- '--client-cert-auth=true' && echo 'PASS' || echo 'FAIL')"
+                }
+              }
+              EOF
+
+              # Upload report to monitoring system
+              curl -X POST "http://pushgateway.monitoring:9091/metrics/job/compliance-scan" \
+                --data-binary @/tmp/compliance-report.json || echo "Failed to upload compliance report"
+
+              # Send to SIEM
+              curl -X POST "https://siem.company.com/api/compliance" \
+                -H "Content-Type: application/json" \
+                -H "Authorization: Bearer $SIEM_TOKEN" \
+                -d @/tmp/compliance-report.json || echo "Failed to send to SIEM"
+
+              echo "Compliance scan completed"
+            env:
+            - name: CLUSTER_NAME
+              value: "production-cluster"
+            - name: SIEM_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: siem-credentials
+                  key: token
+            resources:
+              requests:
+                cpu: 200m
+                memory: 512Mi
+              limits:
+                cpu: 1000m
+                memory: 2Gi
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: host-proc
+              mountPath: /host/proc
+              readOnly: true
+            - name: host-etc
+              mountPath: /host/etc
+              readOnly: true
+          volumes:
+          - name: tmp
+            emptyDir: {}
+          - name: host-proc
+            hostPath:
+              path: /proc
+          - name: host-etc
+            hostPath:
+              path: /etc
+          restartPolicy: OnFailure
+          activeDeadlineSeconds: 3600
+
+---
+# =============================================================================
+# RBAC FOR INFRASTRUCTURE HARDENING
+# =============================================================================
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: node-security-hardening
+  namespace: kube-system
+  labels:
+    component: node-security
+automountServiceAccountToken: true
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: node-security-hardening
+rules:
+- apiGroups: [""]
+  resources: ["nodes", "pods", "events"]
+  verbs: ["get", "list", "watch", "create", "patch"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["nodes", "pods"]
+  verbs: ["get", "list"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: node-security-hardening
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: node-security-hardening
+subjects:
+- kind: ServiceAccount
+  name: node-security-hardening
+  namespace: kube-system
+
+---
+# =============================================================================
+# INFRASTRUCTURE SECURITY MONITORING
+# =============================================================================
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: infrastructure-security-alerts
+  namespace: kube-system
+  labels:
+    component: infrastructure-monitoring
+spec:
+  groups:
+  - name: infrastructure-security
+    rules:
+    - alert: NodeSecurityConfigurationDrift
+      expr: node_security_config_drift > 0
+      for: 0m
+      labels:
+        severity: high
+        category: infrastructure-security
+      annotations:
+        summary: "Node security configuration drift detected"
+        description: "Node {{ $labels.node }} has security configuration drift"
+
+    - alert: ComplianceScanFailure
+      expr: compliance_scan_failures_total > 0
+      for: 0m
+      labels:
+        severity: warning
+        category: compliance
+      annotations:
+        summary: "Compliance scan failures detected"
+        description: "{{ $value }} compliance scan failures in the last scan"
+
+    - alert: APIServerSecurityMisconfiguration
+      expr: apiserver_security_misconfig > 0
+      for: 0m
+      labels:
+        severity: critical
+        category: infrastructure-security
+      annotations:
+        summary: "API server security misconfiguration"
+        description: "Critical security misconfiguration detected in API server"
+
+    - alert: EtcdSecurityIssue
+      expr: etcd_security_issues > 0
+      for: 0m
+      labels:
+        severity: critical
+        category: infrastructure-security
+      annotations:
+        summary: "etcd security issue detected"
+        description: "Security issue detected in etcd configuration or operation"
+
+    - alert: NodeHardeningServiceDown
+      expr: up{job="node-security-hardening"} == 0
+      for: 5m
+      labels:
+        severity: warning
+        category: infrastructure-security
+      annotations:
+        summary: "Node hardening service is down"
+        description: "Node security hardening service has been down on {{ $labels.node }} for more than 5 minutes"

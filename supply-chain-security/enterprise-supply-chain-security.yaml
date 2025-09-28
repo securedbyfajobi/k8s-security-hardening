@@ -1,0 +1,901 @@
+# Enterprise Supply Chain Security and SBOM Policies
+# Comprehensive software supply chain security with SLSA compliance
+# SBOM generation, attestation verification, and provenance tracking
+
+# =============================================================================
+# SUPPLY CHAIN SECURITY NAMESPACE AND RBAC
+# =============================================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: supply-chain-security
+  labels:
+    name: supply-chain-security
+    security-level: critical
+    component: supply-chain
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    slsa.dev/build-level: "3"
+    sbom.company.com/required: "true"
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: supply-chain-operator
+  namespace: supply-chain-security
+  labels:
+    component: supply-chain-operator
+automountServiceAccountToken: true
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: supply-chain-operator
+rules:
+# Image and artifact analysis
+- apiGroups: [""]
+  resources: ["pods", "nodes", "events"]
+  verbs: ["get", "list", "watch", "create", "patch"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "daemonsets", "replicasets", "statefulsets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: ["get", "list", "watch", "create"]
+# SBOM and attestation resources
+- apiGroups: ["sbom.io", "attestation.io"]
+  resources: ["*"]
+  verbs: ["*"]
+# Tekton and build pipeline resources
+- apiGroups: ["tekton.dev"]
+  resources: ["pipelineruns", "taskruns"]
+  verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: supply-chain-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: supply-chain-operator
+subjects:
+- kind: ServiceAccount
+  name: supply-chain-operator
+  namespace: supply-chain-security
+
+---
+# =============================================================================
+# SLSA PROVENANCE VERIFICATION
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: slsa-policy-config
+  namespace: supply-chain-security
+  labels:
+    component: slsa-verification
+data:
+  slsa-policy.yaml: |
+    # SLSA (Supply Chain Levels for Software Artifacts) Policy
+    slsa:
+      # Minimum SLSA level requirements
+      minimum_levels:
+        production: 3
+        staging: 2
+        development: 1
+
+      # Build requirements
+      build:
+        require_hermetic: true
+        require_reproducible: false
+        isolated_build_service: true
+        ephemeral_environment: true
+
+      # Provenance requirements
+      provenance:
+        require_signed: true
+        require_build_service_identity: true
+        require_materials_complete: true
+        require_entry_point_verified: true
+
+      # Trusted builders
+      trusted_builders:
+        - "https://github.com/actions/runner"
+        - "https://tekton.dev/builder/v1"
+        - "https://cloudbuild.googleapis.com"
+        - "https://jenkins.company.com"
+
+      # Materials verification
+      materials:
+        verify_checksums: true
+        verify_sources: true
+        track_dependencies: true
+        block_unknown_sources: true
+
+      # Verification endpoints
+      verification:
+        transparency_log: "https://rekor.sigstore.dev"
+        fulcio_root: "https://fulcio.sigstore.dev"
+        ctlog_public_key: "rekor.pub"
+
+---
+# =============================================================================
+# SBOM GENERATION AND VERIFICATION
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sbom-generator
+  namespace: supply-chain-security
+  labels:
+    app: sbom-generator
+    component: sbom
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: sbom-generator
+  template:
+    metadata:
+      labels:
+        app: sbom-generator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: supply-chain-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+      - name: sbom-generator
+        image: anchore/syft:v0.95.0
+        imagePullPolicy: Always
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        command:
+        - sh
+        - -c
+        - |
+          echo "Starting SBOM generation service..."
+
+          # Watch for new images and generate SBOMs
+          while true; do
+            # Get all unique images in cluster
+            kubectl get pods --all-namespaces -o jsonpath='{range .items[*]}{.spec.containers[*].image}{"\n"}{end}' | \
+              sort -u | grep -v "^$" > /tmp/current-images.txt
+
+            # Process each image
+            while read image; do
+              if [ ! -z "$image" ]; then
+                # Check if SBOM already exists
+                sbom_file="/sbom-store/$(echo $image | tr '/:' '_').spdx.json"
+                if [ ! -f "$sbom_file" ]; then
+                  echo "Generating SBOM for $image"
+
+                  # Generate SBOM in SPDX format
+                  syft "$image" -o spdx-json > "$sbom_file.tmp" && mv "$sbom_file.tmp" "$sbom_file" || rm -f "$sbom_file.tmp"
+
+                  # Generate SBOM in CycloneDX format
+                  cyclonedx_file="/sbom-store/$(echo $image | tr '/:' '_').cyclone.json"
+                  syft "$image" -o cyclonedx-json > "$cyclonedx_file.tmp" && mv "$cyclonedx_file.tmp" "$cyclonedx_file" || rm -f "$cyclonedx_file.tmp"
+
+                  # Upload to SBOM registry
+                  if [ -f "$sbom_file" ]; then
+                    curl -X POST "http://sbom-registry.supply-chain-security:8080/api/v1/sbom" \
+                      -H "Content-Type: application/json" \
+                      -d @"$sbom_file" || echo "Failed to upload SBOM for $image"
+                  fi
+                fi
+              fi
+            done < /tmp/current-images.txt
+
+            sleep 300  # Check every 5 minutes
+          done
+        resources:
+          requests:
+            cpu: 200m
+            memory: 512Mi
+          limits:
+            cpu: 1000m
+            memory: 2Gi
+        volumeMounts:
+        - name: sbom-store
+          mountPath: /sbom-store
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: sbom-store
+        persistentVolumeClaim:
+          claimName: sbom-storage
+      - name: tmp
+        emptyDir: {}
+
+---
+# =============================================================================
+# ATTESTATION VERIFICATION SERVICE
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: attestation-verifier
+  namespace: supply-chain-security
+  labels:
+    app: attestation-verifier
+    component: attestation
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: attestation-verifier
+  template:
+    metadata:
+      labels:
+        app: attestation-verifier
+    spec:
+      serviceAccountName: supply-chain-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+      - name: verifier
+        image: gcr.io/projectsigstore/cosign:v2.2.1
+        imagePullPolicy: Always
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        command:
+        - sh
+        - -c
+        - |
+          echo "Starting attestation verification service..."
+
+          # Start verification webhook server
+          exec cosign webhook --port=8443 \
+            --tls-cert-file=/etc/certs/tls.crt \
+            --tls-key-file=/etc/certs/tls.key \
+            --policy-file=/etc/config/policy.json
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        ports:
+        - name: webhook
+          containerPort: 8443
+          protocol: TCP
+        volumeMounts:
+        - name: certs
+          mountPath: /etc/certs
+          readOnly: true
+        - name: policy-config
+          mountPath: /etc/config
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: certs
+        secret:
+          secretName: attestation-webhook-certs
+      - name: policy-config
+        configMap:
+          name: attestation-policy
+      - name: tmp
+        emptyDir: {}
+
+---
+# =============================================================================
+# SUPPLY CHAIN SECURITY POLICIES
+# =============================================================================
+
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiresupplychainsecurity
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequireSupplyChainSecurity
+      validation:
+        type: object
+        properties:
+          requireSBOM:
+            type: boolean
+          requireAttestation:
+            type: boolean
+          requireProvenance:
+            type: boolean
+          minimumSLSALevel:
+            type: integer
+            minimum: 0
+            maximum: 4
+          trustedBuilders:
+            type: array
+            items:
+              type: string
+          allowedLicenses:
+            type: array
+            items:
+              type: string
+          blockedLicenses:
+            type: array
+            items:
+              type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiresupplychainsecurity
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          image := container.image
+          input.parameters.requireSBOM
+          not has_sbom_annotation(input.review.object)
+          msg := sprintf("Container image %s must have SBOM annotation", [image])
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          image := container.image
+          input.parameters.requireAttestation
+          not has_attestation_annotation(input.review.object)
+          msg := sprintf("Container image %s must have build attestation", [image])
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          image := container.image
+          input.parameters.requireProvenance
+          not has_provenance_annotation(input.review.object)
+          msg := sprintf("Container image %s must have provenance information", [image])
+        }
+
+        has_sbom_annotation(obj) {
+          obj.metadata.annotations["sbom.company.com/available"] == "true"
+        }
+
+        has_attestation_annotation(obj) {
+          obj.metadata.annotations["attestation.company.com/verified"] == "true"
+        }
+
+        has_provenance_annotation(obj) {
+          obj.metadata.annotations["provenance.company.com/builder"]
+        }
+
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequireSupplyChainSecurity
+metadata:
+  name: production-supply-chain-policy
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    namespaces: ["production"]
+  parameters:
+    requireSBOM: true
+    requireAttestation: true
+    requireProvenance: true
+    minimumSLSALevel: 3
+    trustedBuilders:
+    - "https://github.com/actions/runner"
+    - "https://tekton.dev/builder/v1"
+    - "https://cloudbuild.googleapis.com"
+    allowedLicenses:
+    - "MIT"
+    - "Apache-2.0"
+    - "BSD-3-Clause"
+    - "BSD-2-Clause"
+    blockedLicenses:
+    - "GPL-3.0"
+    - "AGPL-3.0"
+
+---
+# =============================================================================
+# DEPENDENCY SCANNING AND TRACKING
+# =============================================================================
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: dependency-scanner
+  namespace: supply-chain-security
+  labels:
+    component: dependency-scanning
+spec:
+  schedule: "0 4 * * *"  # Daily at 4 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: supply-chain-operator
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            fsGroup: 65534
+          containers:
+          - name: dependency-scanner
+            image: owasp/dependency-check:8.4.3
+            imagePullPolicy: Always
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 65534
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            command:
+            - sh
+            - -c
+            - |
+              echo "Starting dependency vulnerability scanning..."
+
+              # Scan all SBOMs for vulnerabilities
+              for sbom_file in /sbom-store/*.spdx.json; do
+                if [ -f "$sbom_file" ]; then
+                  echo "Scanning dependencies in $sbom_file"
+
+                  # Extract package information from SBOM
+                  jq -r '.packages[] | select(.name != null) | "\(.name):\(.versionInfo)"' "$sbom_file" > /tmp/packages.txt
+
+                  # Check each package against vulnerability databases
+                  while read package; do
+                    package_name=$(echo $package | cut -d':' -f1)
+                    package_version=$(echo $package | cut -d':' -f2)
+
+                    # Query OSV database
+                    curl -s -X POST "https://api.osv.dev/v1/query" \
+                      -H "Content-Type: application/json" \
+                      -d "{\"package\":{\"name\":\"$package_name\"},\"version\":\"$package_version\"}" \
+                      > "/tmp/osv_${package_name}_${package_version}.json"
+
+                    # Check for vulnerabilities
+                    vulns=$(jq -r '.vulns[]?.id' "/tmp/osv_${package_name}_${package_version}.json" 2>/dev/null || echo "")
+                    if [ ! -z "$vulns" ]; then
+                      echo "Vulnerabilities found in $package: $vulns"
+
+                      # Create security event
+                      kubectl create event \
+                        --type=Warning \
+                        --reason=VulnerabilityDetected \
+                        --message="Vulnerability detected in package $package: $vulns" \
+                        --namespace=supply-chain-security || true
+                    fi
+                  done < /tmp/packages.txt
+                fi
+              done
+
+              echo "Dependency scanning completed"
+            resources:
+              requests:
+                cpu: 200m
+                memory: 512Mi
+              limits:
+                cpu: 1000m
+                memory: 2Gi
+            volumeMounts:
+            - name: sbom-store
+              mountPath: /sbom-store
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: sbom-store
+            persistentVolumeClaim:
+              claimName: sbom-storage
+          - name: tmp
+            emptyDir: {}
+          restartPolicy: OnFailure
+          activeDeadlineSeconds: 7200
+
+---
+# =============================================================================
+# LICENSE COMPLIANCE SCANNING
+# =============================================================================
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: license-compliance-scanner
+  namespace: supply-chain-security
+  labels:
+    component: license-compliance
+spec:
+  schedule: "0 5 * * *"  # Daily at 5 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: supply-chain-operator
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            fsGroup: 65534
+          containers:
+          - name: license-scanner
+            image: fossology/fossology:4.3.0
+            imagePullPolicy: Always
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 65534
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            command:
+            - sh
+            - -c
+            - |
+              echo "Starting license compliance scanning..."
+
+              # Define license policy
+              ALLOWED_LICENSES="MIT Apache-2.0 BSD-3-Clause BSD-2-Clause ISC"
+              BLOCKED_LICENSES="GPL-3.0 AGPL-3.0 CPAL-1.0"
+
+              # Scan all SBOMs for license compliance
+              for sbom_file in /sbom-store/*.spdx.json; do
+                if [ -f "$sbom_file" ]; then
+                  echo "Checking licenses in $sbom_file"
+
+                  # Extract license information from SBOM
+                  jq -r '.packages[] | select(.licenseConcluded != null) | "\(.name):\(.licenseConcluded)"' "$sbom_file" > /tmp/licenses.txt
+
+                  # Check each license
+                  while read package_license; do
+                    package_name=$(echo $package_license | cut -d':' -f1)
+                    license=$(echo $package_license | cut -d':' -f2)
+
+                    # Check against blocked licenses
+                    for blocked in $BLOCKED_LICENSES; do
+                      if echo "$license" | grep -q "$blocked"; then
+                        echo "VIOLATION: Package $package_name uses blocked license $license"
+
+                        # Create compliance violation event
+                        kubectl create event \
+                          --type=Warning \
+                          --reason=LicenseViolation \
+                          --message="Package $package_name uses blocked license $license" \
+                          --namespace=supply-chain-security || true
+                      fi
+                    done
+
+                    # Check if license is in allowed list
+                    license_allowed=false
+                    for allowed in $ALLOWED_LICENSES; do
+                      if echo "$license" | grep -q "$allowed"; then
+                        license_allowed=true
+                        break
+                      fi
+                    done
+
+                    if [ "$license_allowed" = "false" ]; then
+                      echo "WARNING: Package $package_name uses unknown/unreviewed license $license"
+                    fi
+                  done < /tmp/licenses.txt
+                fi
+              done
+
+              echo "License compliance scanning completed"
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                cpu: 500m
+                memory: 512Mi
+            volumeMounts:
+            - name: sbom-store
+              mountPath: /sbom-store
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: sbom-store
+            persistentVolumeClaim:
+              claimName: sbom-storage
+          - name: tmp
+            emptyDir: {}
+          restartPolicy: OnFailure
+
+---
+# =============================================================================
+# SUPPLY CHAIN MONITORING AND METRICS
+# =============================================================================
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: supply-chain-metrics
+  namespace: supply-chain-security
+  labels:
+    app: supply-chain-metrics
+spec:
+  ports:
+  - name: metrics
+    port: 8080
+    targetPort: 8080
+  selector:
+    app: sbom-generator
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: supply-chain-security
+  namespace: supply-chain-security
+  labels:
+    component: supply-chain-monitoring
+spec:
+  selector:
+    matchLabels:
+      app: supply-chain-metrics
+  endpoints:
+  - port: metrics
+    interval: 30s
+    path: /metrics
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: supply-chain-security-alerts
+  namespace: supply-chain-security
+  labels:
+    component: supply-chain-monitoring
+spec:
+  groups:
+  - name: supply-chain-security
+    rules:
+    - alert: SBOMMissing
+      expr: images_without_sbom_total > 0
+      for: 0m
+      labels:
+        severity: high
+        category: supply-chain
+      annotations:
+        summary: "Images deployed without SBOM"
+        description: "{{ $value }} images are deployed without Software Bill of Materials"
+
+    - alert: VulnerableComponentDetected
+      expr: sbom_vulnerable_components_total > 0
+      for: 0m
+      labels:
+        severity: critical
+        category: supply-chain
+      annotations:
+        summary: "Vulnerable components detected in SBOM"
+        description: "{{ $value }} vulnerable components detected across deployed software"
+
+    - alert: LicenseViolation
+      expr: license_violations_total > 0
+      for: 0m
+      labels:
+        severity: high
+        category: compliance
+      annotations:
+        summary: "License compliance violations detected"
+        description: "{{ $value }} packages violate license policy"
+
+    - alert: UntrustedBuilder
+      expr: untrusted_builder_deployments_total > 0
+      for: 0m
+      labels:
+        severity: high
+        category: supply-chain
+      annotations:
+        summary: "Deployment from untrusted builder"
+        description: "{{ $value }} deployments from untrusted build environments"
+
+    - alert: SupplyChainScannerDown
+      expr: up{job="supply-chain-security"} == 0
+      for: 5m
+      labels:
+        severity: critical
+        category: supply-chain
+      annotations:
+        summary: "Supply chain security scanner is down"
+        description: "Supply chain security monitoring has been down for more than 5 minutes"
+
+---
+# =============================================================================
+# TEKTON INTEGRATION FOR BUILD SECURITY
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: secure-build-pipeline
+  namespace: supply-chain-security
+  labels:
+    component: build-security
+data:
+  secure-pipeline.yaml: |
+    # Secure Build Pipeline Configuration
+    apiVersion: tekton.dev/v1beta1
+    kind: Pipeline
+    metadata:
+      name: secure-build-pipeline
+      namespace: supply-chain-security
+      annotations:
+        slsa.dev/build-level: "3"
+    spec:
+      params:
+      - name: source-repo
+        type: string
+      - name: image-name
+        type: string
+      - name: registry
+        type: string
+        default: "registry.company.com"
+
+      workspaces:
+      - name: source-code
+      - name: build-artifacts
+
+      tasks:
+      # Source verification
+      - name: verify-source
+        taskRef:
+          name: git-clone-verify
+        params:
+        - name: url
+          value: $(params.source-repo)
+        workspaces:
+        - name: output
+          workspace: source-code
+
+      # Dependency scanning
+      - name: scan-dependencies
+        runAfter: ["verify-source"]
+        taskRef:
+          name: dependency-scan
+        workspaces:
+        - name: source
+          workspace: source-code
+
+      # License scanning
+      - name: scan-licenses
+        runAfter: ["verify-source"]
+        taskRef:
+          name: license-scan
+        workspaces:
+        - name: source
+          workspace: source-code
+
+      # Secure build
+      - name: build-image
+        runAfter: ["scan-dependencies", "scan-licenses"]
+        taskRef:
+          name: buildah-build-sign
+        params:
+        - name: IMAGE
+          value: "$(params.registry)/$(params.image-name)"
+        workspaces:
+        - name: source
+          workspace: source-code
+        - name: artifacts
+          workspace: build-artifacts
+
+      # Generate SBOM
+      - name: generate-sbom
+        runAfter: ["build-image"]
+        taskRef:
+          name: syft-generate-sbom
+        params:
+        - name: IMAGE
+          value: "$(params.registry)/$(params.image-name)"
+        workspaces:
+        - name: artifacts
+          workspace: build-artifacts
+
+      # Sign artifacts
+      - name: sign-artifacts
+        runAfter: ["generate-sbom"]
+        taskRef:
+          name: cosign-sign
+        params:
+        - name: IMAGE
+          value: "$(params.registry)/$(params.image-name)"
+        workspaces:
+        - name: artifacts
+          workspace: build-artifacts
+
+      # Generate provenance
+      - name: generate-provenance
+        runAfter: ["sign-artifacts"]
+        taskRef:
+          name: slsa-provenance
+        params:
+        - name: IMAGE
+          value: "$(params.registry)/$(params.image-name)"
+        workspaces:
+        - name: artifacts
+          workspace: build-artifacts
+
+---
+# =============================================================================
+# STORAGE FOR SBOM AND ATTESTATIONS
+# =============================================================================
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sbom-storage
+  namespace: supply-chain-security
+  labels:
+    component: storage
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: fast-ssd
+
+---
+# =============================================================================
+# TRANSPARENCY LOG INTEGRATION
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: transparency-log-config
+  namespace: supply-chain-security
+  labels:
+    component: transparency-log
+data:
+  rekor-config.yaml: |
+    # Rekor Transparency Log Configuration
+    rekor:
+      url: "https://rekor.sigstore.dev"
+      public_key: |
+        -----BEGIN PUBLIC KEY-----
+        MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2G2Y+2tabdTV5BcGiBIx0a9fAFwr
+        kBbmLSGtks4L3qX6yYY0zufBnhC8Ur/iy55GhWP/9A/bY2LhC30M9+RYtw==
+        -----END PUBLIC KEY-----
+
+    # Custom transparency log for internal use
+    internal_log:
+      enabled: true
+      url: "https://transparency-log.company.com"
+      storage_backend: "postgresql"
+
+    # Log verification settings
+    verification:
+      require_inclusion_proof: true
+      verify_signatures: true
+      check_certificate_chain: true

@@ -1,0 +1,921 @@
+# Enterprise Threat Detection and Incident Response
+# Advanced threat detection, behavioral analysis, and automated incident response
+# Integrates SIEM, SOAR, and ML-based anomaly detection for Kubernetes
+
+# =============================================================================
+# THREAT DETECTION NAMESPACE AND RBAC
+# =============================================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: threat-detection
+  labels:
+    name: threat-detection
+    security-level: critical
+    component: threat-detection
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    threat-detection.company.com/enabled: "true"
+    siem.company.com/feed: "enabled"
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: threat-detection-operator
+  namespace: threat-detection
+  labels:
+    component: threat-detection
+automountServiceAccountToken: true
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: threat-detection-operator
+rules:
+# Full cluster visibility for threat detection
+- apiGroups: ["*"]
+  resources: ["*"]
+  verbs: ["get", "list", "watch"]
+# Event creation for security incidents
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+# Pod and node management for incident response
+- apiGroups: [""]
+  resources: ["pods", "nodes"]
+  verbs: ["delete", "patch", "update"]
+# Network policy management for containment
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["create", "update", "patch", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: threat-detection-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: threat-detection-operator
+subjects:
+- kind: ServiceAccount
+  name: threat-detection-operator
+  namespace: threat-detection
+
+---
+# =============================================================================
+# BEHAVIORAL ANALYSIS ENGINE
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: behavioral-analysis-engine
+  namespace: threat-detection
+  labels:
+    app: behavioral-analysis
+    component: threat-detection
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: behavioral-analysis
+  template:
+    metadata:
+      labels:
+        app: behavioral-analysis
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: threat-detection-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+      - name: analysis-engine
+        image: registry.company.com/threat-detection-engine:v2.1.0
+        imagePullPolicy: Always
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
+            cpu: 2000m
+            memory: 4Gi
+        env:
+        - name: ML_MODEL_PATH
+          value: "/models"
+        - name: DETECTION_SENSITIVITY
+          value: "high"
+        - name: BASELINE_LEARNING_PERIOD
+          value: "7d"
+        - name: ANOMALY_THRESHOLD
+          value: "0.85"
+        - name: METRICS_PORT
+          value: "8080"
+        ports:
+        - name: metrics
+          containerPort: 8080
+          protocol: TCP
+        - name: api
+          containerPort: 9090
+          protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 60
+          periodSeconds: 30
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        volumeMounts:
+        - name: ml-models
+          mountPath: /models
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+        - name: baseline-data
+          mountPath: /baseline
+      volumes:
+      - name: ml-models
+        configMap:
+          name: threat-detection-models
+      - name: tmp
+        emptyDir: {}
+      - name: baseline-data
+        persistentVolumeClaim:
+          claimName: behavioral-baseline-data
+
+---
+# =============================================================================
+# THREAT INTELLIGENCE INTEGRATION
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: threat-intelligence-feed
+  namespace: threat-detection
+  labels:
+    app: threat-intel
+    component: threat-detection
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: threat-intel
+  template:
+    metadata:
+      labels:
+        app: threat-intel
+    spec:
+      serviceAccountName: threat-detection-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+      - name: threat-intel-collector
+        image: registry.company.com/threat-intel-collector:v1.3.0
+        imagePullPolicy: Always
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        command:
+        - sh
+        - -c
+        - |
+          echo "Starting threat intelligence collection..."
+
+          while true; do
+            # Collect threat intelligence from multiple sources
+            echo "Fetching threat intelligence feeds..."
+
+            # MITRE ATT&CK framework
+            curl -s "https://attack.mitre.org/data/enterprise-attack.json" | \
+              jq '.objects[] | select(.type=="malware" or .type=="attack-pattern")' > /tmp/mitre-attack.json
+
+            # CVE database
+            curl -s "https://services.nvd.nist.gov/rest/json/cves/1.0/?resultsPerPage=100&startIndex=0" | \
+              jq '.result.CVE_Items[]' > /tmp/cve-feed.json
+
+            # Malware IOCs from threat feeds
+            curl -s -H "Authorization: Bearer $THREAT_INTEL_API_KEY" \
+              "https://api.threatintel.company.com/iocs" > /tmp/iocs.json
+
+            # Process and correlate threat data
+            python3 /scripts/process-threat-intel.py \
+              --mitre-file /tmp/mitre-attack.json \
+              --cve-file /tmp/cve-feed.json \
+              --ioc-file /tmp/iocs.json \
+              --output /threat-intel/processed-intel.json
+
+            # Update threat detection rules
+            kubectl create configmap threat-detection-rules \
+              --from-file=/threat-intel/processed-intel.json \
+              --namespace=threat-detection \
+              --dry-run=client -o yaml | kubectl apply -f -
+
+            sleep 3600  # Update every hour
+          done
+        env:
+        - name: THREAT_INTEL_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: threat-intel-credentials
+              key: api-key
+        resources:
+          requests:
+            cpu: 200m
+            memory: 512Mi
+          limits:
+            cpu: 1000m
+            memory: 2Gi
+        volumeMounts:
+        - name: threat-intel-data
+          mountPath: /threat-intel
+        - name: processing-scripts
+          mountPath: /scripts
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: threat-intel-data
+        persistentVolumeClaim:
+          claimName: threat-intel-storage
+      - name: processing-scripts
+        configMap:
+          name: threat-intel-scripts
+          defaultMode: 0755
+      - name: tmp
+        emptyDir: {}
+
+---
+# =============================================================================
+# AUTOMATED INCIDENT RESPONSE
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incident-response-automation
+  namespace: threat-detection
+  labels:
+    app: incident-response
+    component: automation
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: incident-response
+  template:
+    metadata:
+      labels:
+        app: incident-response
+    spec:
+      serviceAccountName: threat-detection-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+      - name: response-engine
+        image: registry.company.com/incident-response-engine:v1.5.0
+        imagePullPolicy: Always
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        command:
+        - sh
+        - -c
+        - |
+          echo "Starting automated incident response engine..."
+
+          # Watch for security events and respond automatically
+          kubectl get events --all-namespaces --watch --field-selector reason=SecurityIncident -o json | \
+          while read event; do
+            if [ ! -z "$event" ]; then
+              echo "Processing security incident: $event"
+
+              # Parse incident details
+              incident_type=$(echo "$event" | jq -r '.reason')
+              affected_pod=$(echo "$event" | jq -r '.involvedObject.name')
+              namespace=$(echo "$event" | jq -r '.involvedObject.namespace')
+              severity=$(echo "$event" | jq -r '.metadata.labels.severity // "medium"')
+
+              echo "Incident: $incident_type, Pod: $affected_pod, Namespace: $namespace, Severity: $severity"
+
+              # Automated response based on severity
+              case "$severity" in
+                "critical")
+                  echo "CRITICAL incident - Implementing immediate containment"
+
+                  # Isolate the pod
+                  kubectl patch pod "$affected_pod" -n "$namespace" \
+                    --patch '{"metadata":{"labels":{"security.company.com/isolated":"true"}}}' || true
+
+                  # Create isolation network policy
+                  cat <<EOF | kubectl apply -f -
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: isolate-$affected_pod
+            namespace: $namespace
+          spec:
+            podSelector:
+              matchLabels:
+                security.company.com/isolated: "true"
+            policyTypes:
+            - Ingress
+            - Egress
+          EOF
+
+                  # Alert security team immediately
+                  curl -X POST "http://alertmanager.monitoring:9093/api/v1/alerts" \
+                    -H "Content-Type: application/json" \
+                    -d '[{
+                      "labels": {
+                        "alertname": "CriticalSecurityIncident",
+                        "severity": "critical",
+                        "pod": "'$affected_pod'",
+                        "namespace": "'$namespace'"
+                      },
+                      "annotations": {
+                        "summary": "Critical security incident requiring immediate attention",
+                        "description": "Pod '$affected_pod' in namespace '$namespace' has triggered a critical security incident"
+                      }
+                    }]'
+                  ;;
+
+                "high")
+                  echo "HIGH severity incident - Implementing containment measures"
+
+                  # Tag pod for investigation
+                  kubectl annotate pod "$affected_pod" -n "$namespace" \
+                    security.company.com/under-investigation="true" \
+                    security.company.com/incident-time="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
+
+                  # Collect forensic data
+                  kubectl logs "$affected_pod" -n "$namespace" > "/forensics/logs-$affected_pod-$(date +%s).txt" || true
+                  kubectl describe pod "$affected_pod" -n "$namespace" > "/forensics/describe-$affected_pod-$(date +%s).txt" || true
+
+                  # Alert security team
+                  curl -X POST "http://alertmanager.monitoring:9093/api/v1/alerts" \
+                    -H "Content-Type: application/json" \
+                    -d '[{
+                      "labels": {
+                        "alertname": "HighSeveritySecurityIncident",
+                        "severity": "warning",
+                        "pod": "'$affected_pod'",
+                        "namespace": "'$namespace'"
+                      },
+                      "annotations": {
+                        "summary": "High severity security incident detected",
+                        "description": "Pod '$affected_pod' requires security investigation"
+                      }
+                    }]'
+                  ;;
+
+                *)
+                  echo "Medium/Low severity incident - Logging for investigation"
+
+                  # Log incident for later review
+                  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) - $incident_type - $affected_pod - $namespace" >> /logs/security-incidents.log
+                  ;;
+              esac
+            fi
+          done
+        resources:
+          requests:
+            cpu: 200m
+            memory: 512Mi
+          limits:
+            cpu: 1000m
+            memory: 1Gi
+        volumeMounts:
+        - name: forensics-data
+          mountPath: /forensics
+        - name: incident-logs
+          mountPath: /logs
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: forensics-data
+        persistentVolumeClaim:
+          claimName: forensics-storage
+      - name: incident-logs
+        persistentVolumeClaim:
+          claimName: incident-logs-storage
+      - name: tmp
+        emptyDir: {}
+
+---
+# =============================================================================
+# ANOMALY DETECTION RULES
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: anomaly-detection-rules
+  namespace: threat-detection
+  labels:
+    component: anomaly-detection
+data:
+  detection-rules.yaml: |
+    # Anomaly Detection Rules Configuration
+    rules:
+      # Process execution anomalies
+      - name: "unusual_process_execution"
+        description: "Detect unusual process execution patterns"
+        type: "behavioral"
+        severity: "high"
+        conditions:
+          - metric: "process_execution_rate"
+            operator: "greater_than"
+            threshold: 100
+            timeframe: "5m"
+          - metric: "process_diversity_score"
+            operator: "greater_than"
+            threshold: 0.8
+
+      # Network traffic anomalies
+      - name: "unusual_network_connections"
+        description: "Detect unusual network connection patterns"
+        type: "network"
+        severity: "medium"
+        conditions:
+          - metric: "connection_rate"
+            operator: "greater_than"
+            threshold: 1000
+            timeframe: "1m"
+          - metric: "external_connection_ratio"
+            operator: "greater_than"
+            threshold: 0.5
+
+      # Resource usage anomalies
+      - name: "resource_usage_spike"
+        description: "Detect unusual resource consumption patterns"
+        type: "resource"
+        severity: "medium"
+        conditions:
+          - metric: "cpu_usage_increase"
+            operator: "greater_than"
+            threshold: 200
+            timeframe: "2m"
+          - metric: "memory_usage_increase"
+            operator: "greater_than"
+            threshold: 300
+            timeframe: "2m"
+
+      # Authentication anomalies
+      - name: "unusual_authentication_patterns"
+        description: "Detect unusual authentication activities"
+        type: "authentication"
+        severity: "high"
+        conditions:
+          - metric: "failed_auth_rate"
+            operator: "greater_than"
+            threshold: 10
+            timeframe: "1m"
+          - metric: "auth_source_diversity"
+            operator: "greater_than"
+            threshold: 5
+
+      # Container escape detection
+      - name: "container_escape_attempt"
+        description: "Detect potential container escape attempts"
+        type: "container_security"
+        severity: "critical"
+        conditions:
+          - metric: "host_filesystem_access"
+            operator: "equals"
+            threshold: 1
+          - metric: "privileged_operation_count"
+            operator: "greater_than"
+            threshold: 5
+            timeframe: "30s"
+
+      # Data exfiltration detection
+      - name: "data_exfiltration_attempt"
+        description: "Detect potential data exfiltration"
+        type: "data_protection"
+        severity: "critical"
+        conditions:
+          - metric: "egress_data_volume"
+            operator: "greater_than"
+            threshold: 1073741824  # 1GB
+            timeframe: "5m"
+          - metric: "unusual_destination_count"
+            operator: "greater_than"
+            threshold: 10
+
+---
+# =============================================================================
+# THREAT HUNTING AUTOMATION
+# =============================================================================
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: automated-threat-hunting
+  namespace: threat-detection
+  labels:
+    component: threat-hunting
+spec:
+  schedule: "0 */6 * * *"  # Every 6 hours
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: threat-detection-operator
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            fsGroup: 65534
+          containers:
+          - name: threat-hunter
+            image: registry.company.com/threat-hunter:v1.2.0
+            imagePullPolicy: Always
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 65534
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            command:
+            - sh
+            - -c
+            - |
+              echo "Starting automated threat hunting..."
+
+              # Hunt for indicators of compromise
+              echo "Hunting for IOCs..."
+
+              # Check for known malicious IPs
+              kubectl get pods --all-namespaces -o json | \
+                jq -r '.items[].status.podIP' | \
+                while read ip; do
+                  if grep -q "$ip" /threat-intel/malicious-ips.txt 2>/dev/null; then
+                    echo "ALERT: Pod with malicious IP detected: $ip"
+
+                    # Find the pod with this IP
+                    malicious_pod=$(kubectl get pods --all-namespaces -o json | \
+                      jq -r ".items[] | select(.status.podIP==\"$ip\") | \"\(.metadata.namespace)/\(.metadata.name)\"")
+
+                    # Create security incident
+                    kubectl create event \
+                      --type=Warning \
+                      --reason=SecurityIncident \
+                      --message="Pod $malicious_pod has malicious IP $ip" \
+                      --namespace=threat-detection || true
+                  fi
+                done
+
+              # Hunt for suspicious file modifications
+              echo "Hunting for suspicious file activities..."
+              kubectl get events --all-namespaces --field-selector reason=FileSystemChange -o json | \
+                jq -r '.items[] | select(.message | contains("/etc/") or contains("/usr/bin/") or contains("shadow")) |
+                       "\(.involvedObject.namespace)/\(.involvedObject.name): \(.message)"' | \
+                while read suspicious_activity; do
+                  echo "SUSPICIOUS: $suspicious_activity"
+
+                  # Create security event
+                  kubectl create event \
+                    --type=Warning \
+                    --reason=SuspiciousFileActivity \
+                    --message="$suspicious_activity" \
+                    --namespace=threat-detection || true
+                done
+
+              # Hunt for cryptocurrency mining indicators
+              echo "Hunting for cryptocurrency mining..."
+              kubectl top pods --all-namespaces --no-headers | \
+                awk '{if ($3 > 80) print $1 "/" $2 " CPU:" $3}' | \
+                while read high_cpu_pod; do
+                  namespace=$(echo $high_cpu_pod | cut -d'/' -f1)
+                  pod=$(echo $high_cpu_pod | cut -d'/' -f2 | cut -d' ' -f1)
+
+                  # Check for mining-related processes
+                  kubectl exec "$pod" -n "$namespace" -- ps aux 2>/dev/null | \
+                    grep -i -E "(mining|miner|xmrig|cryptonight|monero)" && \
+                    kubectl create event \
+                      --type=Warning \
+                      --reason=CryptocurrencyMining \
+                      --message="Potential cryptocurrency mining detected in $namespace/$pod" \
+                      --namespace=threat-detection || true
+                done
+
+              # Hunt for lateral movement indicators
+              echo "Hunting for lateral movement..."
+              kubectl get networkpolicies --all-namespaces -o json | \
+                jq -r '.items[] | select(.spec.egress | length == 0 or .spec.egress[].to == null) |
+                       "\(.metadata.namespace)/\(.metadata.name) allows unrestricted egress"' | \
+                while read open_egress; do
+                  echo "POTENTIAL LATERAL MOVEMENT RISK: $open_egress"
+                done
+
+              echo "Threat hunting completed"
+            resources:
+              requests:
+                cpu: 200m
+                memory: 512Mi
+              limits:
+                cpu: 1000m
+                memory: 2Gi
+            volumeMounts:
+            - name: threat-intel-data
+              mountPath: /threat-intel
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: threat-intel-data
+            persistentVolumeClaim:
+              claimName: threat-intel-storage
+          - name: tmp
+            emptyDir: {}
+          restartPolicy: OnFailure
+          activeDeadlineSeconds: 3600
+
+---
+# =============================================================================
+# SIEM INTEGRATION
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: siem-forwarder
+  namespace: threat-detection
+  labels:
+    app: siem-forwarder
+    component: integration
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: siem-forwarder
+  template:
+    metadata:
+      labels:
+        app: siem-forwarder
+    spec:
+      serviceAccountName: threat-detection-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+      - name: siem-forwarder
+        image: fluent/fluent-bit:2.2.0
+        imagePullPolicy: Always
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        volumeMounts:
+        - name: fluent-bit-config
+          mountPath: /fluent-bit/etc
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: fluent-bit-config
+        configMap:
+          name: siem-forwarder-config
+      - name: tmp
+        emptyDir: {}
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: siem-forwarder-config
+  namespace: threat-detection
+  labels:
+    component: siem-integration
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush         5
+        Daemon        off
+        Log_Level     info
+        Parsers_File  parsers.conf
+
+    [INPUT]
+        Name              kubernetes_events
+        Tag               k8s.events
+        Kube_URL          https://kubernetes.default.svc:443
+        Kube_CA_File      /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        Kube_Token_File   /var/run/secrets/kubernetes.io/serviceaccount/token
+
+    [FILTER]
+        Name                kubernetes
+        Match               k8s.*
+        Kube_URL            https://kubernetes.default.svc:443
+        Kube_CA_File        /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        Kube_Token_File     /var/run/secrets/kubernetes.io/serviceaccount/token
+
+    [FILTER]
+        Name         grep
+        Match        k8s.*
+        Regex        reason (SecurityIncident|ThreatDetected|SuspiciousActivity|VulnerabilityDetected)
+
+    [OUTPUT]
+        Name        splunk
+        Match       k8s.*
+        Host        siem.company.com
+        Port        8088
+        TLS         On
+        TLS.Verify  On
+        Splunk_Token ${SPLUNK_HEC_TOKEN}
+
+    [OUTPUT]
+        Name        elasticsearch
+        Match       k8s.*
+        Host        elasticsearch.company.com
+        Port        9200
+        Index       kubernetes-security
+        Type        _doc
+        HTTP_User   ${ELASTIC_USER}
+        HTTP_Passwd ${ELASTIC_PASSWORD}
+        TLS         On
+        TLS.Verify  On
+
+---
+# =============================================================================
+# THREAT DETECTION MONITORING
+# =============================================================================
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: threat-detection-alerts
+  namespace: threat-detection
+  labels:
+    component: threat-monitoring
+spec:
+  groups:
+  - name: threat-detection
+    rules:
+    - alert: AnomalyDetected
+      expr: threat_detection_anomalies_total > 0
+      for: 0m
+      labels:
+        severity: warning
+        category: threat-detection
+      annotations:
+        summary: "Security anomaly detected"
+        description: "{{ $value }} security anomalies detected by behavioral analysis"
+
+    - alert: ThreatIntelMatch
+      expr: threat_intel_matches_total > 0
+      for: 0m
+      labels:
+        severity: high
+        category: threat-detection
+      annotations:
+        summary: "Threat intelligence match"
+        description: "{{ $value }} indicators match known threat intelligence"
+
+    - alert: IncidentResponseTriggered
+      expr: incident_response_actions_total > 0
+      for: 0m
+      labels:
+        severity: critical
+        category: incident-response
+      annotations:
+        summary: "Automated incident response triggered"
+        description: "{{ $value }} automated incident response actions executed"
+
+    - alert: ThreatDetectionEngineDown
+      expr: up{job="threat-detection"} == 0
+      for: 5m
+      labels:
+        severity: critical
+        category: threat-detection
+      annotations:
+        summary: "Threat detection engine is down"
+        description: "Threat detection and response system has been down for more than 5 minutes"
+
+    - alert: HighVolumeSecurityEvents
+      expr: rate(security_events_total[5m]) > 100
+      for: 2m
+      labels:
+        severity: warning
+        category: threat-detection
+      annotations:
+        summary: "High volume of security events"
+        description: "{{ $value }} security events per second in the last 5 minutes"
+
+---
+# =============================================================================
+# FORENSICS AND EVIDENCE COLLECTION
+# =============================================================================
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: forensics-storage
+  namespace: threat-detection
+  labels:
+    component: forensics
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 100Gi
+  storageClassName: forensics-storage
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: threat-intel-storage
+  namespace: threat-detection
+  labels:
+    component: threat-intelligence
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 50Gi
+  storageClassName: fast-ssd
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: behavioral-baseline-data
+  namespace: threat-detection
+  labels:
+    component: behavioral-analysis
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+  storageClassName: fast-ssd
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: incident-logs-storage
+  namespace: threat-detection
+  labels:
+    component: incident-response
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 50Gi
+  storageClassName: standard

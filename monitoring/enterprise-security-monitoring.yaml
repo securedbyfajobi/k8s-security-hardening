@@ -1,0 +1,842 @@
+# Enterprise Security Monitoring for Production Kubernetes
+# Comprehensive monitoring, alerting, and observability for security events
+# Integrates Prometheus, Grafana, Falco, and custom security metrics
+
+# =============================================================================
+# MONITORING NAMESPACE AND RBAC
+# =============================================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    name: monitoring
+    security-level: high
+    component: observability
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-security
+  namespace: monitoring
+  labels:
+    component: prometheus
+automountServiceAccountToken: true
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus-security-monitoring
+  labels:
+    component: prometheus
+rules:
+# Metrics collection permissions
+- apiGroups: [""]
+  resources: ["nodes", "nodes/metrics", "nodes/stats", "nodes/proxy"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["services", "endpoints", "pods", "events"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["configmaps", "secrets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "daemonsets", "replicasets", "statefulsets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies", "ingresses"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["policy"]
+  resources: ["poddisruptionbudgets", "podsecuritypolicies"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["security.openshift.io"]
+  resources: ["securitycontextconstraints"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["admission.k8s.io"]
+  resources: ["admissionreviews"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["templates.gatekeeper.sh", "constraints.gatekeeper.sh"]
+  resources: ["*"]
+  verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-security-monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus-security-monitoring
+subjects:
+- kind: ServiceAccount
+  name: prometheus-security
+  namespace: monitoring
+
+---
+# =============================================================================
+# PROMETHEUS SECURITY CONFIGURATION
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-security-config
+  namespace: monitoring
+  labels:
+    component: prometheus
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+      external_labels:
+        cluster: 'production-k8s'
+        environment: 'production'
+
+    rule_files:
+      - "/etc/prometheus/rules/*.yml"
+
+    alerting:
+      alertmanagers:
+      - static_configs:
+        - targets:
+          - alertmanager:9093
+
+    scrape_configs:
+    # Kubernetes API Server Security Metrics
+    - job_name: 'kubernetes-apiservers'
+      kubernetes_sd_configs:
+      - role: endpoints
+      scheme: https
+      tls_config:
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: default;kubernetes;https
+
+    # Kubelet Security Metrics
+    - job_name: 'kubernetes-kubelet'
+      scheme: https
+      tls_config:
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      kubernetes_sd_configs:
+      - role: node
+      relabel_configs:
+      - action: labelmap
+        regex: __meta_kubernetes_node_label_(.+)
+      - target_label: __address__
+        replacement: kubernetes.default.svc:443
+      - source_labels: [__meta_kubernetes_node_name]
+        regex: (.+)
+        target_label: __metrics_path__
+        replacement: /api/v1/nodes/${1}/proxy/metrics
+
+    # Falco Security Events
+    - job_name: 'falco'
+      static_configs:
+      - targets: ['falco.falco-system:8765']
+      metrics_path: /metrics
+
+    # Gatekeeper Admission Controller
+    - job_name: 'gatekeeper'
+      static_configs:
+      - targets: ['gatekeeper-controller-manager-metrics-service.gatekeeper-system:8888']
+
+    # Security Exporters
+    - job_name: 'kube-state-metrics-security'
+      static_configs:
+      - targets: ['kube-state-metrics.monitoring:8080']
+      metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'kube_pod_(container_security_context|spec_security_context|container_status_running).*'
+        action: keep
+
+    # Pod Security Standards Metrics
+    - job_name: 'pod-security-standards'
+      kubernetes_sd_configs:
+      - role: pod
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_security_scan_timestamp]
+        action: keep
+        regex: .+
+
+    # Network Policy Metrics
+    - job_name: 'network-policy-exporter'
+      static_configs:
+      - targets: ['network-policy-exporter.monitoring:9090']
+
+---
+# =============================================================================
+# SECURITY PROMETHEUS RULES
+# =============================================================================
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kubernetes-security-rules
+  namespace: monitoring
+  labels:
+    component: prometheus-rules
+    security-category: comprehensive
+spec:
+  groups:
+  # Critical Security Alerts
+  - name: kubernetes-security-critical
+    interval: 30s
+    rules:
+    - alert: PrivilegedContainerRunning
+      expr: kube_pod_container_info{container_security_context_privileged="true"} > 0
+      for: 0m
+      labels:
+        severity: critical
+        category: security
+        compliance: cis-kubernetes
+      annotations:
+        summary: "Privileged container detected"
+        description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} is running a privileged container {{ $labels.container }}"
+        runbook_url: "https://security.company.com/runbooks/privileged-container"
+
+    - alert: RootUserContainer
+      expr: kube_pod_container_info{container_security_context_run_as_user="0"} > 0
+      for: 0m
+      labels:
+        severity: critical
+        category: security
+      annotations:
+        summary: "Container running as root user"
+        description: "Pod {{ $labels.pod }} container {{ $labels.container }} is running as root (UID 0)"
+
+    - alert: HostNetworkPod
+      expr: kube_pod_spec_host_network == 1
+      for: 0m
+      labels:
+        severity: critical
+        category: security
+      annotations:
+        summary: "Pod using host network"
+        description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} is using host network"
+
+    - alert: HostPIDPod
+      expr: kube_pod_spec_host_pid == 1
+      for: 0m
+      labels:
+        severity: critical
+        category: security
+      annotations:
+        summary: "Pod using host PID namespace"
+        description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} is using host PID namespace"
+
+    - alert: HostIPCPod
+      expr: kube_pod_spec_host_ipc == 1
+      for: 0m
+      labels:
+        severity: critical
+        category: security
+      annotations:
+        summary: "Pod using host IPC namespace"
+        description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} is using host IPC namespace"
+
+    - alert: DangerousCapabilitiesAdded
+      expr: |
+        kube_pod_container_info{container_security_context_capabilities_add=~".*(SYS_ADMIN|NET_ADMIN|SYS_TIME|NET_RAW|SYS_MODULE).*"} > 0
+      for: 0m
+      labels:
+        severity: critical
+        category: security
+      annotations:
+        summary: "Dangerous capabilities added to container"
+        description: "Container {{ $labels.container }} in pod {{ $labels.pod }} has dangerous capabilities added"
+
+  # High Security Alerts
+  - name: kubernetes-security-high
+    interval: 60s
+    rules:
+    - alert: AllowPrivilegeEscalation
+      expr: kube_pod_container_info{container_security_context_allow_privilege_escalation="true"} > 0
+      for: 2m
+      labels:
+        severity: high
+        category: security
+      annotations:
+        summary: "Container allows privilege escalation"
+        description: "Container {{ $labels.container }} in pod {{ $labels.pod }} allows privilege escalation"
+
+    - alert: WritableRootFilesystem
+      expr: kube_pod_container_info{container_security_context_read_only_root_filesystem="false"} > 0
+      for: 5m
+      labels:
+        severity: high
+        category: security
+      annotations:
+        summary: "Container has writable root filesystem"
+        description: "Container {{ $labels.container }} in pod {{ $labels.pod }} has writable root filesystem"
+
+    - alert: MissingResourceLimits
+      expr: |
+        kube_pod_container_resource_limits_cpu_cores == 0
+        or
+        kube_pod_container_resource_limits_memory_bytes == 0
+      for: 5m
+      labels:
+        severity: high
+        category: resource-security
+      annotations:
+        summary: "Container missing resource limits"
+        description: "Container {{ $labels.container }} in pod {{ $labels.pod }} is missing CPU or memory limits"
+
+    - alert: DefaultServiceAccountUsed
+      expr: kube_pod_spec_service_account{service_account="default"} > 0
+      for: 5m
+      labels:
+        severity: high
+        category: security
+      annotations:
+        summary: "Pod using default service account"
+        description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} is using the default service account"
+
+    - alert: ServiceAccountTokenAutoMounted
+      expr: kube_pod_spec_automount_service_account_token == 1
+      for: 5m
+      labels:
+        severity: high
+        category: security
+      annotations:
+        summary: "Service account token auto-mounted"
+        description: "Pod {{ $labels.pod }} has service account token auto-mounted"
+
+  # Network Security Alerts
+  - name: kubernetes-network-security
+    interval: 60s
+    rules:
+    - alert: NoNetworkPolicy
+      expr: |
+        (count by (namespace) (kube_pod_info{namespace!~"kube-system|kube-public|monitoring|falco-system|gatekeeper-system"}))
+        unless
+        (count by (namespace) (kube_networkpolicy_labels))
+      for: 10m
+      labels:
+        severity: warning
+        category: network-security
+      annotations:
+        summary: "Namespace without network policies"
+        description: "Namespace {{ $labels.namespace }} has pods but no network policies"
+
+    - alert: NetworkPolicyDeniedConnections
+      expr: increase(networkpolicy_drop_count_total[5m]) > 10
+      for: 2m
+      labels:
+        severity: warning
+        category: network-security
+      annotations:
+        summary: "High number of network policy denials"
+        description: "{{ $value }} connections denied by network policies in the last 5 minutes"
+
+  # RBAC Security Alerts
+  - name: kubernetes-rbac-security
+    interval: 300s
+    rules:
+    - alert: WildcardRoleBinding
+      expr: kube_role_info{role=~".*\\*.*"} > 0
+      for: 0m
+      labels:
+        severity: critical
+        category: rbac-security
+      annotations:
+        summary: "Wildcard permissions in RBAC role"
+        description: "Role {{ $labels.role }} in namespace {{ $labels.namespace }} contains wildcard permissions"
+
+    - alert: ClusterAdminBinding
+      expr: kube_clusterrolebinding_info{clusterrole="cluster-admin"} > 0
+      for: 0m
+      labels:
+        severity: high
+        category: rbac-security
+      annotations:
+        summary: "cluster-admin role binding detected"
+        description: "ClusterRoleBinding {{ $labels.clusterrolebinding }} grants cluster-admin privileges"
+
+    - alert: ExcessiveRoleBindings
+      expr: count by (namespace) (kube_rolebinding_info) > 50
+      for: 10m
+      labels:
+        severity: warning
+        category: rbac-security
+      annotations:
+        summary: "Excessive role bindings in namespace"
+        description: "Namespace {{ $labels.namespace }} has {{ $value }} role bindings"
+
+  # Admission Controller Alerts
+  - name: gatekeeper-security
+    interval: 60s
+    rules:
+    - alert: GatekeeperViolations
+      expr: increase(gatekeeper_violations_total[5m]) > 0
+      for: 0m
+      labels:
+        severity: warning
+        category: admission-control
+      annotations:
+        summary: "Gatekeeper policy violations"
+        description: "{{ $value }} policy violations detected in the last 5 minutes"
+
+    - alert: GatekeeperDown
+      expr: up{job="gatekeeper"} == 0
+      for: 5m
+      labels:
+        severity: critical
+        category: admission-control
+      annotations:
+        summary: "Gatekeeper controller is down"
+        description: "Gatekeeper admission controller has been down for more than 5 minutes"
+
+  # Falco Runtime Security Alerts
+  - name: falco-runtime-security
+    interval: 30s
+    rules:
+    - alert: FalcoSecurityEvent
+      expr: increase(falco_events_total[1m]) > 0
+      for: 0m
+      labels:
+        severity: high
+        category: runtime-security
+      annotations:
+        summary: "Falco security event detected"
+        description: "Falco detected {{ $value }} security events in the last minute"
+
+    - alert: FalcoDown
+      expr: up{job="falco"} == 0
+      for: 5m
+      labels:
+        severity: critical
+        category: runtime-security
+      annotations:
+        summary: "Falco is down"
+        description: "Falco runtime security monitoring has been down for more than 5 minutes"
+
+  # Compliance Monitoring
+  - name: compliance-monitoring
+    interval: 3600s  # Check hourly
+    rules:
+    - alert: CISComplianceViolation
+      expr: compliance_cis_score < 80
+      for: 0m
+      labels:
+        severity: high
+        category: compliance
+        framework: cis-kubernetes
+      annotations:
+        summary: "CIS Kubernetes Benchmark compliance below threshold"
+        description: "CIS compliance score is {{ $value }}%, below the required 80%"
+
+    - alert: NSAComplianceViolation
+      expr: compliance_nsa_score < 85
+      for: 0m
+      labels:
+        severity: high
+        category: compliance
+        framework: nsa-cisa
+      annotations:
+        summary: "NSA/CISA compliance below threshold"
+        description: "NSA/CISA compliance score is {{ $value }}%, below the required 85%"
+
+---
+# =============================================================================
+# GRAFANA SECURITY DASHBOARDS
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-security-dashboards
+  namespace: monitoring
+  labels:
+    component: grafana
+    dashboard-type: security
+data:
+  kubernetes-security-overview.json: |
+    {
+      "dashboard": {
+        "id": null,
+        "title": "Kubernetes Security Overview",
+        "tags": ["kubernetes", "security"],
+        "style": "dark",
+        "timezone": "browser",
+        "panels": [
+          {
+            "id": 1,
+            "title": "Security Score",
+            "type": "stat",
+            "targets": [
+              {
+                "expr": "security_score_total",
+                "legendFormat": "Overall Security Score"
+              }
+            ],
+            "fieldConfig": {
+              "defaults": {
+                "color": {
+                  "mode": "thresholds"
+                },
+                "thresholds": {
+                  "steps": [
+                    {"color": "red", "value": 0},
+                    {"color": "yellow", "value": 70},
+                    {"color": "green", "value": 85}
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "id": 2,
+            "title": "Active Security Alerts",
+            "type": "stat",
+            "targets": [
+              {
+                "expr": "ALERTS{alertstate=\"firing\", category=\"security\"}",
+                "legendFormat": "Active Alerts"
+              }
+            ]
+          },
+          {
+            "id": 3,
+            "title": "Privileged Containers",
+            "type": "graph",
+            "targets": [
+              {
+                "expr": "sum(kube_pod_container_info{container_security_context_privileged=\"true\"})",
+                "legendFormat": "Privileged Containers"
+              }
+            ]
+          },
+          {
+            "id": 4,
+            "title": "Network Policy Violations",
+            "type": "graph",
+            "targets": [
+              {
+                "expr": "rate(networkpolicy_drop_count_total[5m])",
+                "legendFormat": "Dropped Connections"
+              }
+            ]
+          }
+        ],
+        "time": {
+          "from": "now-1h",
+          "to": "now"
+        },
+        "refresh": "30s"
+      }
+    }
+
+  falco-security-events.json: |
+    {
+      "dashboard": {
+        "id": null,
+        "title": "Falco Security Events",
+        "tags": ["falco", "runtime-security"],
+        "panels": [
+          {
+            "id": 1,
+            "title": "Security Events Rate",
+            "type": "graph",
+            "targets": [
+              {
+                "expr": "rate(falco_events_total[5m])",
+                "legendFormat": "Events per second"
+              }
+            ]
+          },
+          {
+            "id": 2,
+            "title": "Events by Severity",
+            "type": "piechart",
+            "targets": [
+              {
+                "expr": "sum by (priority) (falco_events_total)",
+                "legendFormat": "{{ priority }}"
+              }
+            ]
+          },
+          {
+            "id": 3,
+            "title": "Top Security Rules Triggered",
+            "type": "table",
+            "targets": [
+              {
+                "expr": "topk(10, sum by (rule) (rate(falco_events_total[1h])))",
+                "legendFormat": "{{ rule }}"
+              }
+            ]
+          }
+        ]
+      }
+    }
+
+---
+# =============================================================================
+# ALERTMANAGER SECURITY CONFIGURATION
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-security-config
+  namespace: monitoring
+  labels:
+    component: alertmanager
+data:
+  alertmanager.yml: |
+    global:
+      smtp_smarthost: 'smtp.company.com:587'
+      smtp_from: 'alerts@company.com'
+      smtp_auth_username: 'alerts@company.com'
+      smtp_auth_password_file: '/etc/alertmanager/secrets/smtp-password'
+
+    route:
+      group_by: ['alertname', 'cluster', 'service']
+      group_wait: 10s
+      group_interval: 10s
+      repeat_interval: 12h
+      receiver: 'security-team'
+      routes:
+      # Critical security alerts
+      - match:
+          severity: critical
+          category: security
+        receiver: 'security-critical'
+        group_wait: 0s
+        repeat_interval: 1h
+
+      # Runtime security events
+      - match:
+          category: runtime-security
+        receiver: 'security-runtime'
+        group_wait: 5s
+        repeat_interval: 4h
+
+      # Compliance violations
+      - match:
+          category: compliance
+        receiver: 'compliance-team'
+        group_wait: 1m
+        repeat_interval: 24h
+
+    receivers:
+    - name: 'security-critical'
+      email_configs:
+      - to: 'security-critical@company.com'
+        subject: '🚨 CRITICAL Kubernetes Security Alert'
+        body: |
+          Alert: {{ .CommonAnnotations.summary }}
+          Description: {{ .CommonAnnotations.description }}
+          Cluster: {{ .CommonLabels.cluster }}
+          Severity: {{ .CommonLabels.severity }}
+          Time: {{ .FireTime }}
+      slack_configs:
+      - api_url_file: '/etc/alertmanager/secrets/slack-webhook'
+        channel: '#security-critical'
+        title: 'Critical Security Alert'
+        text: '{{ .CommonAnnotations.summary }}'
+      pagerduty_configs:
+      - routing_key_file: '/etc/alertmanager/secrets/pagerduty-key'
+        description: '{{ .CommonAnnotations.summary }}'
+
+    - name: 'security-runtime'
+      email_configs:
+      - to: 'security-team@company.com'
+        subject: '⚠️ Runtime Security Event'
+        body: |
+          Alert: {{ .CommonAnnotations.summary }}
+          Description: {{ .CommonAnnotations.description }}
+          Time: {{ .FireTime }}
+      slack_configs:
+      - api_url_file: '/etc/alertmanager/secrets/slack-webhook'
+        channel: '#security-alerts'
+        title: 'Runtime Security Event'
+
+    - name: 'compliance-team'
+      email_configs:
+      - to: 'compliance@company.com'
+        subject: '📋 Compliance Violation Detected'
+        body: |
+          Framework: {{ .CommonLabels.framework }}
+          Alert: {{ .CommonAnnotations.summary }}
+          Description: {{ .CommonAnnotations.description }}
+
+    - name: 'security-team'
+      email_configs:
+      - to: 'security-team@company.com'
+        subject: 'Kubernetes Security Alert'
+        body: |
+          Alert: {{ .CommonAnnotations.summary }}
+          Description: {{ .CommonAnnotations.description }}
+
+---
+# =============================================================================
+# SECURITY METRICS EXPORTERS
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: security-metrics-exporter
+  namespace: monitoring
+  labels:
+    app: security-metrics-exporter
+    component: monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: security-metrics-exporter
+  template:
+    metadata:
+      labels:
+        app: security-metrics-exporter
+    spec:
+      serviceAccountName: prometheus-security
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+      - name: exporter
+        image: registry.company.com/security-metrics-exporter:v1.0.0
+        imagePullPolicy: Always
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          runAsGroup: 65534
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+        ports:
+        - name: metrics
+          containerPort: 8080
+          protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        env:
+        - name: METRICS_PORT
+          value: "8080"
+        - name: LOG_LEVEL
+          value: "info"
+        - name: SCAN_INTERVAL
+          value: "60s"
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: security-metrics-exporter
+  namespace: monitoring
+  labels:
+    app: security-metrics-exporter
+spec:
+  ports:
+  - name: metrics
+    port: 8080
+    targetPort: 8080
+  selector:
+    app: security-metrics-exporter
+
+---
+# =============================================================================
+# COMPLIANCE MONITORING
+# =============================================================================
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: compliance-scanner
+  namespace: monitoring
+  labels:
+    component: compliance
+spec:
+  schedule: "0 6 * * *"  # Daily at 6 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: prometheus-security
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            fsGroup: 65534
+          containers:
+          - name: compliance-scanner
+            image: registry.company.com/compliance-scanner:v1.0.0
+            imagePullPolicy: Always
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 65534
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 100m
+                memory: 128Mi
+              limits:
+                cpu: 500m
+                memory: 512Mi
+            env:
+            - name: COMPLIANCE_FRAMEWORKS
+              value: "cis-kubernetes,nsa-cisa,nist"
+            - name: OUTPUT_FORMAT
+              value: "prometheus,json"
+            - name: METRICS_ENDPOINT
+              value: "http://pushgateway.monitoring:9091"
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: output
+              mountPath: /output
+          volumes:
+          - name: tmp
+            emptyDir: {}
+          - name: output
+            emptyDir: {}
+          restartPolicy: OnFailure
+          activeDeadlineSeconds: 3600

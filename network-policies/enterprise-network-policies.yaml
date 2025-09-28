@@ -1,0 +1,940 @@
+# Enterprise Network Policies for Production Kubernetes
+# Comprehensive zero-trust network segmentation following security best practices
+# Compliant with CIS Kubernetes Benchmark and enterprise security standards
+
+# =============================================================================
+# GLOBAL DEFAULT DENY POLICIES
+# =============================================================================
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: global-default-deny-all
+  namespace: production
+  labels:
+    policy-type: default-deny
+    security-level: high
+  annotations:
+    policy.kubernetes.io/description: "Global default deny all ingress and egress traffic"
+    policy.kubernetes.io/category: "baseline-security"
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: global-default-deny-all
+  namespace: staging
+  labels:
+    policy-type: default-deny
+    security-level: medium
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: global-default-deny-all
+  namespace: development
+  labels:
+    policy-type: default-deny
+    security-level: low
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+
+---
+# =============================================================================
+# DNS RESOLUTION POLICIES
+# =============================================================================
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-resolution
+  namespace: production
+  labels:
+    policy-type: dns-access
+    security-level: high
+  annotations:
+    policy.kubernetes.io/description: "Allow DNS resolution for all pods"
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  # Allow DNS resolution via kube-dns/coredns
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: kube-system
+    - podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+  # Allow DNS via coredns
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: kube-system
+    - podSelector:
+        matchLabels:
+          k8s-app: coredns
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-resolution
+  namespace: staging
+  labels:
+    policy-type: dns-access
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: kube-system
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-resolution
+  namespace: development
+  labels:
+    policy-type: dns-access
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: kube-system
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+
+---
+# =============================================================================
+# APPLICATION TIER NETWORK POLICIES (PRODUCTION)
+# =============================================================================
+
+# Frontend Network Policy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-network-policy
+  namespace: production
+  labels:
+    app: frontend
+    tier: web
+    policy-type: application
+    security-level: high
+  annotations:
+    policy.kubernetes.io/description: "Frontend application network access controls"
+spec:
+  podSelector:
+    matchLabels:
+      app: frontend
+      tier: web
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow ingress from load balancer/ingress controller
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: ingress-nginx
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: ingress-nginx
+    ports:
+    - protocol: TCP
+      port: 8080
+    - protocol: TCP
+      port: 3000
+  # Allow ingress from monitoring
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring
+    - podSelector:
+        matchLabels:
+          app: prometheus
+    ports:
+    - protocol: TCP
+      port: 9090
+  egress:
+  # Allow egress to backend services
+  - to:
+    - podSelector:
+        matchLabels:
+          app: backend
+          tier: api
+    ports:
+    - protocol: TCP
+      port: 8080
+    - protocol: TCP
+      port: 8443
+  # Allow egress to external APIs (controlled)
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 443
+    - protocol: TCP
+      port: 80
+
+---
+# Backend Network Policy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend-network-policy
+  namespace: production
+  labels:
+    app: backend
+    tier: api
+    policy-type: application
+    security-level: high
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+      tier: api
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow ingress from frontend
+  - from:
+    - podSelector:
+        matchLabels:
+          app: frontend
+          tier: web
+    ports:
+    - protocol: TCP
+      port: 8080
+    - protocol: TCP
+      port: 8443
+  # Allow ingress from API gateway
+  - from:
+    - podSelector:
+        matchLabels:
+          app: api-gateway
+    ports:
+    - protocol: TCP
+      port: 8080
+  # Allow monitoring
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring
+    - podSelector:
+        matchLabels:
+          app: prometheus
+    ports:
+    - protocol: TCP
+      port: 9090
+  egress:
+  # Allow egress to database
+  - to:
+    - podSelector:
+        matchLabels:
+          app: database
+          tier: data
+    ports:
+    - protocol: TCP
+      port: 5432
+    - protocol: TCP
+      port: 3306
+    - protocol: TCP
+      port: 27017
+  # Allow egress to cache/redis
+  - to:
+    - podSelector:
+        matchLabels:
+          app: redis
+          tier: cache
+    ports:
+    - protocol: TCP
+      port: 6379
+  # Allow egress to message queue
+  - to:
+    - podSelector:
+        matchLabels:
+          app: rabbitmq
+          tier: messaging
+    ports:
+    - protocol: TCP
+      port: 5672
+    - protocol: TCP
+      port: 15672
+  # Allow external service calls
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 443
+    - protocol: TCP
+      port: 80
+
+---
+# Database Network Policy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: database-network-policy
+  namespace: production
+  labels:
+    app: database
+    tier: data
+    policy-type: application
+    security-level: critical
+spec:
+  podSelector:
+    matchLabels:
+      app: database
+      tier: data
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow ingress from backend only
+  - from:
+    - podSelector:
+        matchLabels:
+          app: backend
+          tier: api
+    ports:
+    - protocol: TCP
+      port: 5432  # PostgreSQL
+    - protocol: TCP
+      port: 3306  # MySQL
+    - protocol: TCP
+      port: 27017 # MongoDB
+  # Allow backup services
+  - from:
+    - podSelector:
+        matchLabels:
+          app: backup-service
+    ports:
+    - protocol: TCP
+      port: 5432
+    - protocol: TCP
+      port: 3306
+    - protocol: TCP
+      port: 27017
+  # Allow monitoring
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring
+    - podSelector:
+        matchLabels:
+          app: prometheus
+    ports:
+    - protocol: TCP
+      port: 9090
+    - protocol: TCP
+      port: 9187  # PostgreSQL exporter
+    - protocol: TCP
+      port: 9104  # MySQL exporter
+  egress:
+  # Very limited egress for database
+  # Allow backup to external storage
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 443  # HTTPS for cloud backup
+
+---
+# =============================================================================
+# CACHE AND MESSAGING TIER POLICIES
+# =============================================================================
+
+# Redis Cache Network Policy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-network-policy
+  namespace: production
+  labels:
+    app: redis
+    tier: cache
+    policy-type: application
+spec:
+  podSelector:
+    matchLabels:
+      app: redis
+      tier: cache
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow ingress from backend applications
+  - from:
+    - podSelector:
+        matchLabels:
+          app: backend
+          tier: api
+    ports:
+    - protocol: TCP
+      port: 6379
+  # Allow monitoring
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring
+    ports:
+    - protocol: TCP
+      port: 9121  # Redis exporter
+  egress:
+  # Redis cluster communication
+  - to:
+    - podSelector:
+        matchLabels:
+          app: redis
+          tier: cache
+    ports:
+    - protocol: TCP
+      port: 6379
+    - protocol: TCP
+      port: 16379
+
+---
+# Message Queue Network Policy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: messaging-network-policy
+  namespace: production
+  labels:
+    app: rabbitmq
+    tier: messaging
+    policy-type: application
+spec:
+  podSelector:
+    matchLabels:
+      app: rabbitmq
+      tier: messaging
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow ingress from backend services
+  - from:
+    - podSelector:
+        matchLabels:
+          app: backend
+          tier: api
+    ports:
+    - protocol: TCP
+      port: 5672   # AMQP
+    - protocol: TCP
+      port: 15672  # Management UI
+  # Allow worker services
+  - from:
+    - podSelector:
+        matchLabels:
+          app: worker
+          tier: processing
+    ports:
+    - protocol: TCP
+      port: 5672
+  # Allow monitoring
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring
+    ports:
+    - protocol: TCP
+      port: 15692  # Prometheus metrics
+  egress:
+  # RabbitMQ cluster communication
+  - to:
+    - podSelector:
+        matchLabels:
+          app: rabbitmq
+          tier: messaging
+    ports:
+    - protocol: TCP
+      port: 25672  # Clustering
+
+---
+# =============================================================================
+# INFRASTRUCTURE SERVICES POLICIES
+# =============================================================================
+
+# Monitoring Network Policy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: monitoring-network-policy
+  namespace: monitoring
+  labels:
+    policy-type: infrastructure
+    security-level: high
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow ingress from ingress controller for Grafana
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: ingress-nginx
+    ports:
+    - protocol: TCP
+      port: 3000  # Grafana
+  # Allow Prometheus federation
+  - from:
+    - podSelector:
+        matchLabels:
+          app: prometheus
+    ports:
+    - protocol: TCP
+      port: 9090
+  egress:
+  # Allow egress to scrape metrics from all namespaces
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: production
+    ports:
+    - protocol: TCP
+      port: 9090
+    - protocol: TCP
+      port: 9100
+    - protocol: TCP
+      port: 9187
+    - protocol: TCP
+      port: 9104
+    - protocol: TCP
+      port: 9121
+    - protocol: TCP
+      port: 15692
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: staging
+    ports:
+    - protocol: TCP
+      port: 9090
+    - protocol: TCP
+      port: 9100
+  # Allow alertmanager webhook notifications
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 443
+    - protocol: TCP
+      port: 80
+
+---
+# Logging Network Policy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: logging-network-policy
+  namespace: logging
+  labels:
+    policy-type: infrastructure
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow log collection from all namespaces
+  - from:
+    - namespaceSelector: {}
+    ports:
+    - protocol: TCP
+      port: 24224  # Fluentd
+    - protocol: TCP
+      port: 5140   # Syslog
+  # Allow access to Kibana
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: ingress-nginx
+    ports:
+    - protocol: TCP
+      port: 5601  # Kibana
+  egress:
+  # Allow Elasticsearch cluster communication
+  - to:
+    - podSelector:
+        matchLabels:
+          app: elasticsearch
+    ports:
+    - protocol: TCP
+      port: 9200
+    - protocol: TCP
+      port: 9300
+
+---
+# =============================================================================
+# SECURITY SERVICES POLICIES
+# =============================================================================
+
+# Falco Security Monitoring Policy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: falco-network-policy
+  namespace: falco-system
+  labels:
+    policy-type: security
+    security-level: critical
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: falco
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow monitoring of Falco
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring
+    - podSelector:
+        matchLabels:
+          app: prometheus
+    ports:
+    - protocol: TCP
+      port: 8765  # Falco metrics
+  egress:
+  # Allow Falco to send alerts
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 443
+    - protocol: TCP
+      port: 80
+    - protocol: TCP
+      port: 25    # SMTP
+    - protocol: TCP
+      port: 587   # SMTP TLS
+
+---
+# OPA Gatekeeper Policy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gatekeeper-network-policy
+  namespace: gatekeeper-system
+  labels:
+    policy-type: security
+    security-level: critical
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow Kubernetes API server to reach admission webhook
+  - from: []
+    ports:
+    - protocol: TCP
+      port: 8443  # Admission webhook
+  # Allow monitoring
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring
+    ports:
+    - protocol: TCP
+      port: 8888  # Metrics
+  egress:
+  # Allow egress to Kubernetes API
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 443
+    - protocol: TCP
+      port: 6443
+
+---
+# =============================================================================
+# CROSS-NAMESPACE COMMUNICATION POLICIES
+# =============================================================================
+
+# Allow Ingress Controller Access
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-controller
+  namespace: production
+  labels:
+    policy-type: ingress-access
+spec:
+  podSelector:
+    matchLabels:
+      expose: "true"
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: ingress-nginx
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: ingress-nginx
+
+---
+# Service Mesh Communication (if using Istio)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-istio-system
+  namespace: production
+  labels:
+    policy-type: service-mesh
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow Istio sidecar injection and management
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: istio-system
+    ports:
+    - protocol: TCP
+      port: 15090  # Envoy admin
+    - protocol: TCP
+      port: 15001  # Envoy outbound
+    - protocol: TCP
+      port: 15006  # Envoy inbound
+  egress:
+  # Allow egress to Istio control plane
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: istio-system
+    ports:
+    - protocol: TCP
+      port: 15010  # Pilot
+    - protocol: TCP
+      port: 15011  # Pilot mTLS
+    - protocol: TCP
+      port: 8080   # Citadel
+
+---
+# =============================================================================
+# STAGING ENVIRONMENT POLICIES
+# =============================================================================
+
+# Staging Application Policy (More Permissive)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: staging-application-policy
+  namespace: staging
+  labels:
+    policy-type: application
+    security-level: medium
+spec:
+  podSelector:
+    matchLabels:
+      tier: application
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow ingress from ingress controller
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: ingress-nginx
+    ports:
+    - protocol: TCP
+      port: 8080
+    - protocol: TCP
+      port: 3000
+  # Allow cross-pod communication within namespace
+  - from:
+    - podSelector: {}
+    ports:
+    - protocol: TCP
+      port: 8080
+    - protocol: TCP
+      port: 5432
+    - protocol: TCP
+      port: 6379
+  egress:
+  # Allow egress within namespace
+  - to:
+    - podSelector: {}
+  # Allow external access
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 443
+    - protocol: TCP
+      port: 80
+
+---
+# =============================================================================
+# EMERGENCY ACCESS POLICIES
+# =============================================================================
+
+# Emergency Break-Glass Network Access
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: emergency-access-policy
+  namespace: production
+  labels:
+    policy-type: emergency
+    emergency: "true"
+  annotations:
+    emergency.access/reason: "Break-glass emergency network access"
+    emergency.access/approved-by: "security-team@company.com"
+    emergency.access/expires: "2024-12-31T23:59:59Z"
+spec:
+  podSelector:
+    matchLabels:
+      emergency-access: "enabled"
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow emergency access from admin pods
+  - from:
+    - podSelector:
+        matchLabels:
+          role: emergency-admin
+  egress:
+  # Allow emergency egress
+  - to: []
+
+---
+# =============================================================================
+# KUBE-SYSTEM NAMESPACE PROTECTION
+# =============================================================================
+
+# Protect kube-system namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kube-system-protection
+  namespace: kube-system
+  labels:
+    policy-type: system-protection
+    security-level: critical
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # Allow DNS queries
+  - from: []
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+  # Allow monitoring
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring
+    ports:
+    - protocol: TCP
+      port: 10250  # kubelet metrics
+    - protocol: TCP
+      port: 10255  # kubelet read-only
+  egress:
+  # Allow system components to communicate
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 443
+    - protocol: TCP
+      port: 6443
+    - protocol: TCP
+      port: 2379  # etcd
+    - protocol: TCP
+      port: 2380  # etcd
+
+---
+# =============================================================================
+# NETWORK POLICY VALIDATION
+# =============================================================================
+
+# Test Network Policy Connectivity
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: network-policy-test
+  namespace: production
+  labels:
+    policy-type: testing
+    temporary: "true"
+  annotations:
+    policy.kubernetes.io/description: "Temporary policy for testing network connectivity"
+spec:
+  podSelector:
+    matchLabels:
+      app: network-test
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: network-test
+    ports:
+    - protocol: TCP
+      port: 8080
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: network-test
+    ports:
+    - protocol: TCP
+      port: 8080

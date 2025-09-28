@@ -1,0 +1,844 @@
+# Enterprise Pod Security Standards for Production Kubernetes
+# Comprehensive security policies following Pod Security Standards v1.28+
+# Compliant with CIS Kubernetes Benchmark and enterprise security requirements
+
+# =============================================================================
+# NAMESPACE CONFIGURATION WITH POD SECURITY STANDARDS
+# =============================================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: production
+  labels:
+    name: production
+    security-level: critical
+    environment: production
+    # Pod Security Standards enforcement
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+  annotations:
+    # Security annotations
+    seccomp.security.alpha.kubernetes.io/pod: runtime/default
+    container.apparmor.security.beta.kubernetes.io/default: runtime/default
+    scheduler.alpha.kubernetes.io/node-selector: security-level=high
+    # Compliance annotations
+    compliance.enterprise.io/framework: CIS-Kubernetes-Benchmark
+    compliance.enterprise.io/level: Level-2
+    compliance.enterprise.io/last-audit: "2024-01-01"
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: staging
+  labels:
+    name: staging
+    security-level: high
+    environment: staging
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+  annotations:
+    seccomp.security.alpha.kubernetes.io/pod: runtime/default
+    container.apparmor.security.beta.kubernetes.io/default: runtime/default
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: development
+  labels:
+    name: development
+    security-level: medium
+    environment: development
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    seccomp.security.alpha.kubernetes.io/pod: runtime/default
+
+---
+# =============================================================================
+# ENTERPRISE LIMIT RANGES (PRODUCTION)
+# =============================================================================
+
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: production-container-limits
+  namespace: production
+  labels:
+    policy-type: resource-limits
+    security-level: critical
+  annotations:
+    policy.kubernetes.io/description: "Enterprise container resource limits for production"
+spec:
+  limits:
+  # Container limits
+  - type: Container
+    default:
+      cpu: "1000m"
+      memory: "1Gi"
+      ephemeral-storage: "2Gi"
+    defaultRequest:
+      cpu: "100m"
+      memory: "128Mi"
+      ephemeral-storage: "100Mi"
+    max:
+      cpu: "4000m"
+      memory: "8Gi"
+      ephemeral-storage: "10Gi"
+    min:
+      cpu: "50m"
+      memory: "64Mi"
+      ephemeral-storage: "50Mi"
+    maxLimitRequestRatio:
+      cpu: "10"
+      memory: "4"
+  # Pod limits
+  - type: Pod
+    max:
+      cpu: "8000m"
+      memory: "16Gi"
+      ephemeral-storage: "20Gi"
+  # PVC limits
+  - type: PersistentVolumeClaim
+    min:
+      storage: "1Gi"
+    max:
+      storage: "1Ti"
+
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: staging-container-limits
+  namespace: staging
+  labels:
+    policy-type: resource-limits
+spec:
+  limits:
+  - type: Container
+    default:
+      cpu: "500m"
+      memory: "512Mi"
+      ephemeral-storage: "1Gi"
+    defaultRequest:
+      cpu: "50m"
+      memory: "64Mi"
+      ephemeral-storage: "50Mi"
+    max:
+      cpu: "2000m"
+      memory: "4Gi"
+      ephemeral-storage: "5Gi"
+    min:
+      cpu: "25m"
+      memory: "32Mi"
+      ephemeral-storage: "25Mi"
+
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: development-container-limits
+  namespace: development
+  labels:
+    policy-type: resource-limits
+spec:
+  limits:
+  - type: Container
+    default:
+      cpu: "200m"
+      memory: "256Mi"
+      ephemeral-storage: "500Mi"
+    defaultRequest:
+      cpu: "25m"
+      memory: "32Mi"
+      ephemeral-storage: "25Mi"
+    max:
+      cpu: "1000m"
+      memory: "2Gi"
+      ephemeral-storage: "2Gi"
+    min:
+      cpu: "10m"
+      memory: "16Mi"
+      ephemeral-storage: "10Mi"
+
+---
+# =============================================================================
+# ENTERPRISE RESOURCE QUOTAS
+# =============================================================================
+
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: production-compute-quota
+  namespace: production
+  labels:
+    quota-type: compute-resources
+    security-level: critical
+spec:
+  hard:
+    # CPU and Memory quotas
+    requests.cpu: "50"
+    requests.memory: "100Gi"
+    limits.cpu: "200"
+    limits.memory: "400Gi"
+    requests.ephemeral-storage: "50Gi"
+    limits.ephemeral-storage: "200Gi"
+    # Object count quotas
+    pods: "100"
+    services: "50"
+    secrets: "100"
+    configmaps: "200"
+    persistentvolumeclaims: "50"
+    # Security-related quotas
+    count/deployments.apps: "50"
+    count/statefulsets.apps: "20"
+    count/daemonsets.apps: "10"
+    count/jobs.batch: "100"
+    count/cronjobs.batch: "50"
+
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: production-object-quota
+  namespace: production
+  labels:
+    quota-type: object-count
+spec:
+  hard:
+    # Network objects
+    count/networkpolicies.networking.k8s.io: "50"
+    count/ingresses.networking.k8s.io: "20"
+    # Security objects
+    count/roles.rbac.authorization.k8s.io: "20"
+    count/rolebindings.rbac.authorization.k8s.io: "50"
+    count/serviceaccounts: "50"
+    # Storage objects
+    requests.storage: "1Ti"
+
+---
+# =============================================================================
+# SECURITY CONTEXT CONSTRAINTS (PRODUCTION)
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: security-context-requirements
+  namespace: production
+  labels:
+    policy-type: security-context
+    security-level: critical
+data:
+  security-requirements.yaml: |
+    # Enterprise Security Context Requirements
+    securityContext:
+      # Pod-level security context
+      pod:
+        runAsNonRoot: true
+        runAsUser: 65534  # nobody user
+        runAsGroup: 65534 # nobody group
+        fsGroup: 65534
+        fsGroupChangePolicy: "OnRootMismatch"
+        seccompProfile:
+          type: RuntimeDefault
+        supplementalGroups: []
+        sysctls: []
+
+      # Container-level security context
+      container:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        privileged: false
+        procMount: Default
+        seccompProfile:
+          type: RuntimeDefault
+        capabilities:
+          drop:
+          - ALL
+        seLinuxOptions: {}
+        windowsOptions: {}
+
+---
+# =============================================================================
+# POD DISRUPTION BUDGETS
+# =============================================================================
+
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: production-critical-apps-pdb
+  namespace: production
+  labels:
+    policy-type: availability
+    criticality: high
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      tier: critical
+      environment: production
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: production-frontend-pdb
+  namespace: production
+spec:
+  minAvailable: "50%"
+  selector:
+    matchLabels:
+      app: frontend
+      tier: web
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: production-backend-pdb
+  namespace: production
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: backend
+      tier: api
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: production-database-pdb
+  namespace: production
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: database
+      tier: data
+
+---
+# =============================================================================
+# PRIORITY CLASSES
+# =============================================================================
+
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: system-critical
+  labels:
+    priority-level: system-critical
+value: 2000000000
+globalDefault: false
+description: "System critical priority class for essential infrastructure components"
+
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: production-critical
+value: 1000000
+globalDefault: false
+description: "Production critical applications priority class"
+
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: production-high
+value: 100000
+globalDefault: false
+description: "Production high priority applications"
+
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: production-normal
+value: 10000
+globalDefault: true
+description: "Production normal priority applications"
+
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: production-low
+value: 1000
+globalDefault: false
+description: "Production low priority applications"
+
+---
+# =============================================================================
+# RUNTIME CLASSES (SECURITY FOCUSED)
+# =============================================================================
+
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor-secure
+  labels:
+    security-level: high
+    runtime-type: gvisor
+handler: runsc
+overhead:
+  podFixed:
+    memory: "20Mi"
+    cpu: "10m"
+scheduling:
+  nodeClassForConformance: gvisor-nodes
+  tolerations:
+  - key: "runtime"
+    operator: "Equal"
+    value: "gvisor"
+    effect: "NoSchedule"
+
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: kata-secure
+  labels:
+    security-level: high
+    runtime-type: kata
+handler: kata-runtime
+overhead:
+  podFixed:
+    memory: "130Mi"
+    cpu: "250m"
+scheduling:
+  nodeClassForConformance: kata-nodes
+
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: runc-hardened
+  labels:
+    security-level: medium
+    runtime-type: runc
+handler: runc
+overhead:
+  podFixed:
+    memory: "5Mi"
+    cpu: "5m"
+
+---
+# =============================================================================
+# SECURITY POLICY TEMPLATES
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: secure-pod-template
+  namespace: production
+  labels:
+    template-type: security
+    usage: pod-deployment
+data:
+  secure-pod-spec.yaml: |
+    # Enterprise Secure Pod Template
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: secure-application
+      namespace: production
+      labels:
+        security-level: high
+        compliance: enterprise
+      annotations:
+        seccomp.security.alpha.kubernetes.io/pod: runtime/default
+        container.apparmor.security.beta.kubernetes.io/app: runtime/default
+    spec:
+      # Security Context (Pod Level)
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        fsGroupChangePolicy: "OnRootMismatch"
+        seccompProfile:
+          type: RuntimeDefault
+        supplementalGroups: []
+
+      # Service Account (Non-default)
+      serviceAccountName: secure-app-sa
+      automountServiceAccountToken: false
+
+      # DNS Policy
+      dnsPolicy: ClusterFirst
+
+      # Restart Policy
+      restartPolicy: Always
+
+      # Priority Class
+      priorityClassName: production-normal
+
+      # Runtime Class (Optional for enhanced security)
+      # runtimeClassName: gvisor-secure
+
+      # Node Selection
+      nodeSelector:
+        security-level: high
+
+      # Tolerations
+      tolerations:
+      - key: "dedicated"
+        operator: "Equal"
+        value: "production"
+        effect: "NoSchedule"
+
+      # Affinity Rules
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - secure-application
+              topologyKey: kubernetes.io/hostname
+
+      # Container Specifications
+      containers:
+      - name: app
+        image: registry.company.com/secure-app:v1.0.0
+        imagePullPolicy: Always
+
+        # Security Context (Container Level)
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          runAsGroup: 65534
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          privileged: false
+          procMount: Default
+          seccompProfile:
+            type: RuntimeDefault
+          capabilities:
+            drop:
+            - ALL
+            # add: []  # Only add specific capabilities if absolutely necessary
+
+        # Resource Requirements
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "128Mi"
+            ephemeral-storage: "100Mi"
+          limits:
+            cpu: "1000m"
+            memory: "1Gi"
+            ephemeral-storage: "2Gi"
+
+        # Probes
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+            scheme: HTTP
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8080
+            scheme: HTTP
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+
+        # Startup Probe
+        startupProbe:
+          httpGet:
+            path: /startup
+            port: 8080
+            scheme: HTTP
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 30
+
+        # Environment Variables
+        env:
+        - name: ENV
+          value: "production"
+        - name: LOG_LEVEL
+          value: "info"
+
+        # Volume Mounts
+        volumeMounts:
+        - name: tmp-volume
+          mountPath: /tmp
+          readOnly: false
+        - name: var-run-volume
+          mountPath: /var/run
+          readOnly: false
+        - name: config-volume
+          mountPath: /etc/config
+          readOnly: true
+        - name: secret-volume
+          mountPath: /etc/secrets
+          readOnly: true
+
+      # Volumes
+      volumes:
+      - name: tmp-volume
+        emptyDir:
+          sizeLimit: "100Mi"
+      - name: var-run-volume
+        emptyDir:
+          sizeLimit: "100Mi"
+      - name: config-volume
+        configMap:
+          name: app-config
+          defaultMode: 0644
+      - name: secret-volume
+        secret:
+          secretName: app-secrets
+          defaultMode: 0600
+
+      # Image Pull Secrets
+      imagePullSecrets:
+      - name: registry-secret
+
+---
+# =============================================================================
+# STAGING ENVIRONMENT CONFIGURATIONS
+# =============================================================================
+
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: staging-quota
+  namespace: staging
+spec:
+  hard:
+    requests.cpu: "20"
+    requests.memory: "40Gi"
+    limits.cpu: "40"
+    limits.memory: "80Gi"
+    pods: "50"
+    services: "25"
+    secrets: "50"
+    configmaps: "100"
+    persistentvolumeclaims: "25"
+
+---
+# =============================================================================
+# DEVELOPMENT ENVIRONMENT CONFIGURATIONS
+# =============================================================================
+
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: development-quota
+  namespace: development
+spec:
+  hard:
+    requests.cpu: "10"
+    requests.memory: "20Gi"
+    limits.cpu: "20"
+    limits.memory: "40Gi"
+    pods: "25"
+    services: "15"
+    secrets: "25"
+    configmaps: "50"
+    persistentvolumeclaims: "10"
+
+---
+# =============================================================================
+# ADMISSION CONTROLLER VALIDATION WEBHOOK
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pod-security-validation-config
+  namespace: production
+  labels:
+    component: admission-controller
+    security-level: critical
+data:
+  validation-rules.yaml: |
+    # Pod Security Validation Rules
+    validation:
+      required_labels:
+        - security-level
+        - environment
+        - app
+
+      forbidden_capabilities:
+        - SYS_ADMIN
+        - NET_ADMIN
+        - SYS_TIME
+        - NET_RAW
+        - SYS_MODULE
+        - DAC_READ_SEARCH
+        - DAC_OVERRIDE
+        - FOWNER
+        - FSETID
+        - KILL
+        - SETGID
+        - SETUID
+        - LINUX_IMMUTABLE
+        - NET_BIND_SERVICE
+        - NET_BROADCAST
+        - IPC_LOCK
+        - IPC_OWNER
+        - SYS_CHROOT
+        - SYS_PTRACE
+        - SYS_PACCT
+        - SYS_BOOT
+        - SYS_NICE
+        - SYS_RESOURCE
+        - SYS_TTY_CONFIG
+        - MKNOD
+        - LEASE
+        - AUDIT_WRITE
+        - AUDIT_CONTROL
+        - SETFCAP
+        - MAC_OVERRIDE
+        - MAC_ADMIN
+        - SYSLOG
+        - WAKE_ALARM
+        - BLOCK_SUSPEND
+
+      required_security_context:
+        runAsNonRoot: true
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        privileged: false
+
+      forbidden_host_access:
+        - hostNetwork
+        - hostPID
+        - hostIPC
+        - hostPath
+
+      required_resource_limits:
+        - cpu
+        - memory
+        - ephemeral-storage
+
+      maximum_resource_limits:
+        cpu: "4000m"
+        memory: "8Gi"
+        ephemeral-storage: "10Gi"
+
+---
+# =============================================================================
+# MONITORING AND COMPLIANCE
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pod-security-monitoring
+  namespace: production
+  labels:
+    component: monitoring
+    security-level: high
+data:
+  monitoring-config.yaml: |
+    # Pod Security Monitoring Configuration
+    monitoring:
+      # Security events to monitor
+      security_events:
+        - privileged_container_created
+        - root_user_container
+        - capability_added
+        - hostpath_mount
+        - host_network_access
+        - security_context_violation
+
+      # Compliance checks
+      compliance_checks:
+        cis_kubernetes:
+          - "5.1.1 - Ensure that the cluster-admin role is only used where required"
+          - "5.1.3 - Minimize wildcard use in Roles and ClusterRoles"
+          - "5.2.2 - Minimize the admission of containers wishing to share the host process ID namespace"
+          - "5.2.3 - Minimize the admission of containers wishing to share the host IPC namespace"
+          - "5.2.4 - Minimize the admission of containers wishing to share the host network namespace"
+          - "5.2.5 - Minimize the admission of containers with allowPrivilegeEscalation"
+          - "5.7.3 - Apply Security Context to Your Pods and Containers"
+          - "5.7.4 - The default namespace should not be used"
+
+      # Alert thresholds
+      alerts:
+        high_severity:
+          - privileged_containers: 0
+          - root_containers: 0
+          - excessive_capabilities: 0
+        medium_severity:
+          - missing_resource_limits: 5
+          - missing_security_context: 3
+          - default_service_account: 10
+
+---
+# =============================================================================
+# COMPLIANCE DOCUMENTATION
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pod-security-compliance-doc
+  namespace: production
+  labels:
+    component: documentation
+    compliance: enterprise
+data:
+  compliance-mapping.md: |
+    # Pod Security Standards Compliance Mapping
+
+    ## CIS Kubernetes Benchmark v1.23
+
+    ### 5.2 Pod Security Policies / Pod Security Standards
+    - **5.2.1** Minimize the admission of privileged containers ✅
+    - **5.2.2** Minimize the admission of containers wishing to share the host process ID namespace ✅
+    - **5.2.3** Minimize the admission of containers wishing to share the host IPC namespace ✅
+    - **5.2.4** Minimize the admission of containers wishing to share the host network namespace ✅
+    - **5.2.5** Minimize the admission of containers with allowPrivilegeEscalation ✅
+    - **5.2.6** Minimize the admission of root containers ✅
+    - **5.2.7** Minimize the admission of containers with the NET_RAW capability ✅
+    - **5.2.8** Minimize the admission of containers with added capabilities ✅
+    - **5.2.9** Minimize the admission of containers with capabilities assigned ✅
+
+    ### 5.7 General Policies
+    - **5.7.3** Apply Security Context to Your Pods and Containers ✅
+    - **5.7.4** The default namespace should not be used ✅
+
+    ## NSA/CISA Kubernetes Hardening Guide
+    - **Pod Security Standards**: Enforced at namespace level ✅
+    - **Resource Limits**: Configured via LimitRange and ResourceQuota ✅
+    - **Security Context**: Mandatory for all containers ✅
+    - **Non-root Execution**: Enforced via Pod Security Standards ✅
+    - **Read-only Root Filesystem**: Required for all containers ✅
+
+    ## NIST Cybersecurity Framework
+    - **ID.AM-1**: Physical devices and systems inventory ✅ (via labels and monitoring)
+    - **ID.AM-2**: Software platforms and applications inventory ✅ (via resource tracking)
+    - **PR.AC-4**: Access permissions and authorizations are managed ✅ (via RBAC integration)
+    - **PR.DS-5**: Protections against data leaks are implemented ✅ (via security contexts)
+    - **DE.AE-3**: Event data are collected and correlated ✅ (via monitoring configuration)

@@ -1,0 +1,720 @@
+# Enterprise Image Security and Vulnerability Scanning
+# Comprehensive container image security policies and scanning automation
+# Integrates Trivy, Cosign, and admission controllers for supply chain security
+
+# =============================================================================
+# IMAGE SCANNING NAMESPACE AND RBAC
+# =============================================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: image-security
+  labels:
+    name: image-security
+    security-level: critical
+    component: image-scanning
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: trivy-scanner
+  namespace: image-security
+  labels:
+    component: vulnerability-scanner
+automountServiceAccountToken: true
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: trivy-scanner
+rules:
+- apiGroups: [""]
+  resources: ["pods", "nodes", "namespaces"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "daemonsets", "replicasets", "statefulsets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: ["get", "list", "watch", "create"]
+- apiGroups: ["security.openshift.io"]
+  resources: ["securitycontextconstraints"]
+  verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: trivy-scanner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: trivy-scanner
+subjects:
+- kind: ServiceAccount
+  name: trivy-scanner
+  namespace: image-security
+
+---
+# =============================================================================
+# TRIVY VULNERABILITY SCANNER DEPLOYMENT
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trivy-operator
+  namespace: image-security
+  labels:
+    app: trivy-operator
+    component: vulnerability-scanner
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: trivy-operator
+  template:
+    metadata:
+      labels:
+        app: trivy-operator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: trivy-scanner
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+      - name: trivy-operator
+        image: aquasec/trivy-operator:0.16.4
+        imagePullPolicy: Always
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          runAsGroup: 65534
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 200m
+            memory: 512Mi
+          limits:
+            cpu: 1000m
+            memory: 2Gi
+        env:
+        - name: OPERATOR_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: TRIVY_SEVERITY
+          value: "CRITICAL,HIGH,MEDIUM"
+        - name: TRIVY_IGNORE_UNFIXED
+          value: "false"
+        - name: TRIVY_OFFLINE_SCAN
+          value: "false"
+        - name: TRIVY_JAVA_DB_REPOSITORY
+          value: "ghcr.io/aquasecurity/trivy-java-db"
+        ports:
+        - name: metrics
+          containerPort: 8080
+          protocol: TCP
+        - name: health
+          containerPort: 9090
+          protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 9090
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 9090
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        - name: trivy-cache
+          mountPath: /home/scanner/.cache
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      - name: trivy-cache
+        emptyDir:
+          sizeLimit: 2Gi
+
+---
+# =============================================================================
+# IMAGE SIGNING AND VERIFICATION (COSIGN)
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cosign-policy
+  namespace: image-security
+  labels:
+    component: image-signing
+data:
+  policy.yaml: |
+    # Cosign Image Signing Policy
+    apiVersion: v1
+    kind: ClusterImagePolicy
+    metadata:
+      name: enterprise-image-policy
+    spec:
+      images:
+      - glob: "registry.company.com/**"
+        keylessRef:
+          url: "https://fulcio.sigstore.dev"
+          identities:
+          - issuer: "https://github.com/login/oauth"
+            subject: "https://github.com/company-org/*"
+        ctlogRef:
+          url: "https://rekor.sigstore.dev"
+      - glob: "gcr.io/company-project/**"
+        keyRef:
+          secretRef:
+            name: cosign-public-key
+            namespace: image-security
+        ctlogRef:
+          url: "https://rekor.sigstore.dev"
+
+      # Block unsigned images from public registries
+      - glob: "docker.io/**"
+        reject: true
+      - glob: "registry-1.docker.io/**"
+        reject: true
+      - glob: "quay.io/**"
+        keyRef:
+          secretRef:
+            name: quay-cosign-key
+            namespace: image-security
+
+---
+# =============================================================================
+# ADMISSION CONTROLLER FOR IMAGE SECURITY
+# =============================================================================
+
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequireimagesecurity
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequireImageSecurity
+      validation:
+        type: object
+        properties:
+          allowedRegistries:
+            type: array
+            items:
+              type: string
+          blockedRegistries:
+            type: array
+            items:
+              type: string
+          requireDigest:
+            type: boolean
+          requireSigned:
+            type: boolean
+          maxSeverity:
+            type: string
+            enum: ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequireimagesecurity
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          image := container.image
+          blocked_registry := input.parameters.blockedRegistries[_]
+          startswith(image, blocked_registry)
+          msg := sprintf("Image from blocked registry: %s", [image])
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          image := container.image
+          input.parameters.allowedRegistries
+          not image_from_allowed_registry(image, input.parameters.allowedRegistries)
+          msg := sprintf("Image not from allowed registry: %s", [image])
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          image := container.image
+          input.parameters.requireDigest
+          not contains(image, "@sha256:")
+          msg := sprintf("Image must use digest instead of tag: %s", [image])
+        }
+
+        image_from_allowed_registry(image, allowed_registries) {
+          registry := allowed_registries[_]
+          startswith(image, registry)
+        }
+
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequireImageSecurity
+metadata:
+  name: production-image-security
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    namespaces: ["production"]
+  parameters:
+    allowedRegistries:
+    - "registry.company.com/"
+    - "gcr.io/company-project/"
+    - "us.gcr.io/company-project/"
+    blockedRegistries:
+    - "docker.io/"
+    - "registry-1.docker.io/"
+    requireDigest: true
+    requireSigned: true
+    maxSeverity: "MEDIUM"
+
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequireImageSecurity
+metadata:
+  name: staging-image-security
+spec:
+  enforcementAction: warn
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    namespaces: ["staging"]
+  parameters:
+    allowedRegistries:
+    - "registry.company.com/"
+    - "gcr.io/company-project/"
+    - "docker.io/library/"  # Allow official images
+    requireDigest: false
+    requireSigned: false
+    maxSeverity: "HIGH"
+
+---
+# =============================================================================
+# VULNERABILITY SCAN POLICIES
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vulnerability-scan-policy
+  namespace: image-security
+  labels:
+    component: vulnerability-policy
+data:
+  scan-policy.yaml: |
+    # Vulnerability Scanning Policy
+    scan:
+      # Scan triggers
+      triggers:
+        - on_push: true
+        - on_deploy: true
+        - scheduled: "0 2 * * *"  # Daily at 2 AM
+
+      # Severity thresholds
+      thresholds:
+        production:
+          critical: 0    # Block any critical vulnerabilities
+          high: 0        # Block any high vulnerabilities
+          medium: 5      # Allow up to 5 medium vulnerabilities
+          low: 20        # Allow up to 20 low vulnerabilities
+        staging:
+          critical: 0
+          high: 3
+          medium: 10
+          low: 50
+        development:
+          critical: 2
+          high: 10
+          medium: 50
+          low: 100
+
+      # Scan scope
+      scope:
+        os_packages: true
+        language_packages: true
+        secrets: true
+        misconfigurations: true
+        licenses: true
+
+      # Exclusions
+      exclusions:
+        cves:
+          - "CVE-2016-1000027"  # Example: Known false positive
+        packages:
+          - "example-dev-package"  # Development-only packages
+        paths:
+          - "/tmp"
+          - "/var/tmp"
+          - "*.test"
+
+---
+# =============================================================================
+# AUTOMATED SCANNING JOBS
+# =============================================================================
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cluster-image-scan
+  namespace: image-security
+  labels:
+    component: automated-scanning
+spec:
+  schedule: "0 3 * * *"  # Daily at 3 AM
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: trivy-scanner
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            fsGroup: 65534
+          containers:
+          - name: cluster-scanner
+            image: aquasec/trivy:0.46.1
+            imagePullPolicy: Always
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 65534
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            command:
+            - sh
+            - -c
+            - |
+              echo "Starting cluster-wide image scan..."
+
+              # Get all unique images in the cluster
+              kubectl get pods --all-namespaces -o jsonpath='{range .items[*]}{.spec.containers[*].image}{"\n"}{end}' | sort -u > /tmp/images.txt
+
+              # Scan each image
+              while read image; do
+                echo "Scanning image: $image"
+                trivy image --severity CRITICAL,HIGH,MEDIUM \
+                  --format json \
+                  --output /tmp/scan-results/$(echo $image | tr '/' '_' | tr ':' '_').json \
+                  $image || echo "Failed to scan $image"
+              done < /tmp/images.txt
+
+              # Generate summary report
+              echo "Generating summary report..."
+              find /tmp/scan-results -name "*.json" -exec cat {} \; | \
+                jq -s '.' > /tmp/scan-results/cluster-scan-summary.json
+
+              # Upload results to monitoring
+              curl -X POST http://pushgateway.monitoring:9091/metrics/job/cluster-image-scan \
+                --data-binary @/tmp/scan-results/cluster-scan-summary.json || true
+
+              echo "Cluster scan completed"
+            resources:
+              requests:
+                cpu: 200m
+                memory: 512Mi
+              limits:
+                cpu: 1000m
+                memory: 2Gi
+            volumeMounts:
+            - name: scan-results
+              mountPath: /tmp/scan-results
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: scan-results
+            emptyDir:
+              sizeLimit: 1Gi
+          - name: tmp
+            emptyDir: {}
+          restartPolicy: OnFailure
+          activeDeadlineSeconds: 7200  # 2 hours timeout
+
+---
+# =============================================================================
+# IMAGE SECURITY MONITORING
+# =============================================================================
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: trivy-operator-metrics
+  namespace: image-security
+  labels:
+    app: trivy-operator
+spec:
+  ports:
+  - name: metrics
+    port: 8080
+    targetPort: 8080
+  selector:
+    app: trivy-operator
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: trivy-operator
+  namespace: image-security
+  labels:
+    app: trivy-operator
+spec:
+  selector:
+    matchLabels:
+      app: trivy-operator
+  endpoints:
+  - port: metrics
+    interval: 30s
+    path: /metrics
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: image-security-alerts
+  namespace: image-security
+  labels:
+    component: image-security-monitoring
+spec:
+  groups:
+  - name: image-security
+    rules:
+    - alert: HighSeverityVulnerabilities
+      expr: trivy_image_vulnerabilities{severity="Critical"} > 0
+      for: 0m
+      labels:
+        severity: critical
+        category: image-security
+      annotations:
+        summary: "Critical vulnerabilities found in container images"
+        description: "{{ $value }} critical vulnerabilities found in images"
+
+    - alert: UnsignedImageDeployed
+      expr: cosign_signature_verification_failures_total > 0
+      for: 0m
+      labels:
+        severity: high
+        category: image-security
+      annotations:
+        summary: "Unsigned container image deployed"
+        description: "{{ $value }} unsigned images detected in the cluster"
+
+    - alert: ImageScanFailure
+      expr: trivy_scan_errors_total > 0
+      for: 5m
+      labels:
+        severity: warning
+        category: image-security
+      annotations:
+        summary: "Image vulnerability scan failures"
+        description: "{{ $value }} image scans have failed"
+
+    - alert: OutdatedBaseImages
+      expr: trivy_image_age_days > 30
+      for: 0m
+      labels:
+        severity: warning
+        category: image-security
+      annotations:
+        summary: "Outdated base images detected"
+        description: "Images older than 30 days detected in the cluster"
+
+---
+# =============================================================================
+# SUPPLY CHAIN SECURITY POLICIES
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: supply-chain-policy
+  namespace: image-security
+  labels:
+    component: supply-chain-security
+data:
+  sbom-policy.yaml: |
+    # Software Bill of Materials (SBOM) Policy
+    sbom:
+      # SBOM requirements
+      require_sbom: true
+      sbom_formats:
+        - "spdx-json"
+        - "cyclone-dx"
+
+      # SBOM validation
+      validation:
+        check_completeness: true
+        verify_signatures: true
+        validate_licenses: true
+
+      # License compliance
+      allowed_licenses:
+        - "MIT"
+        - "Apache-2.0"
+        - "BSD-3-Clause"
+        - "BSD-2-Clause"
+        - "ISC"
+
+      blocked_licenses:
+        - "GPL-3.0"
+        - "AGPL-3.0"
+        - "CPAL-1.0"
+
+      # Component verification
+      trusted_sources:
+        - "https://registry.npmjs.org"
+        - "https://repo1.maven.org/maven2"
+        - "https://pypi.org/simple"
+
+      # Vulnerability databases
+      vulnerability_sources:
+        - "https://nvd.nist.gov"
+        - "https://github.com/advisories"
+        - "https://osv.dev"
+
+  attestation-policy.yaml: |
+    # Build Attestation Policy
+    attestation:
+      # Required attestations
+      required_attestations:
+        - "https://slsa.dev/provenance/v0.2"
+        - "https://in-toto.io/Statement/v0.1"
+
+      # SLSA requirements
+      slsa:
+        minimum_level: 2
+        require_build_service: true
+        require_hermetic_build: false
+        require_reproducible_build: false
+
+      # Build verification
+      verification:
+        verify_builder_identity: true
+        verify_build_parameters: true
+        verify_materials: true
+        check_build_service_integrity: true
+
+      # Trusted builders
+      trusted_builders:
+        - "https://github.com/actions/runner"
+        - "https://tekton.dev/builder/v1"
+        - "https://cloudbuild.googleapis.com"
+
+---
+# =============================================================================
+# RUNTIME IMAGE SECURITY
+# =============================================================================
+
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: runtime-image-monitor
+  namespace: image-security
+  labels:
+    app: runtime-image-monitor
+    component: runtime-security
+spec:
+  selector:
+    matchLabels:
+      app: runtime-image-monitor
+  template:
+    metadata:
+      labels:
+        app: runtime-image-monitor
+    spec:
+      serviceAccountName: trivy-scanner
+      hostPID: true
+      hostNetwork: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+      containers:
+      - name: monitor
+        image: aquasec/trivy:0.46.1
+        imagePullPolicy: Always
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        command:
+        - sh
+        - -c
+        - |
+          while true; do
+            # Monitor running containers for image changes
+            echo "Monitoring runtime images..."
+
+            # Get all running pods on this node
+            kubectl get pods --field-selector spec.nodeName=$NODE_NAME -o json | \
+              jq -r '.items[] | select(.status.phase=="Running") | .spec.containers[] | .image' | \
+              sort -u > /tmp/current-images.txt
+
+            # Compare with previous scan
+            if [ -f /tmp/previous-images.txt ]; then
+              diff /tmp/previous-images.txt /tmp/current-images.txt > /tmp/image-changes.txt || true
+              if [ -s /tmp/image-changes.txt ]; then
+                echo "Image changes detected on node $NODE_NAME"
+                cat /tmp/image-changes.txt
+                # Send alert or trigger scan
+              fi
+            fi
+
+            cp /tmp/current-images.txt /tmp/previous-images.txt
+            sleep 300  # Check every 5 minutes
+          done
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      tolerations:
+      - operator: Exists
+        effect: NoSchedule

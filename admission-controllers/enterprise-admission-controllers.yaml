@@ -1,0 +1,868 @@
+# Enterprise Admission Controllers for Production Kubernetes
+# Comprehensive policy enforcement using OPA Gatekeeper and ValidatingAdmissionWebhooks
+# Replaces deprecated PodSecurityPolicy with modern policy-as-code approach
+
+# =============================================================================
+# OPA GATEKEEPER INSTALLATION AND CONFIGURATION
+# =============================================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gatekeeper-system
+  labels:
+    name: gatekeeper-system
+    security-level: critical
+    component: admission-control
+    admission.gatekeeper.sh/ignore: "no-self-managing"
+  annotations:
+    admission.gatekeeper.sh/ignore: "no-self-managing"
+
+---
+# Gatekeeper Controller Manager
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gatekeeper-controller-manager
+  namespace: gatekeeper-system
+  labels:
+    control-plane: controller-manager
+    gatekeeper.sh/operation: webhook
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      control-plane: controller-manager
+      gatekeeper.sh/operation: webhook
+  template:
+    metadata:
+      labels:
+        control-plane: controller-manager
+        gatekeeper.sh/operation: webhook
+    spec:
+      serviceAccountName: gatekeeper-admin
+      priorityClassName: system-critical
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+      containers:
+      - name: manager
+        image: openpolicyagent/gatekeeper:v3.14.0
+        imagePullPolicy: Always
+        args:
+        - --port=8443
+        - --health-addr=:9090
+        - --prometheus-port=8888
+        - --logtostderr
+        - --log-denies=true
+        - --emit-admission-events=true
+        - --admission-events-involve-namespace=true
+        - --operation=webhook
+        - --enable-external-data=false
+        - --enable-generator-resource-expansion=true
+        - --max-serving-threads=10
+        - --tls-min-version=1.3
+        - --audit-chunk-size=500
+        - --log-level=INFO
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            cpu: 1000m
+            memory: 512Mi
+        ports:
+        - containerPort: 8443
+          name: webhook-server
+          protocol: TCP
+        - containerPort: 9090
+          name: healthz
+          protocol: TCP
+        - containerPort: 8888
+          name: metrics
+          protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 9090
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 9090
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        volumeMounts:
+        - name: cert
+          mountPath: /certs
+          readOnly: true
+        - name: tmp-volume
+          mountPath: /tmp
+      volumes:
+      - name: cert
+        secret:
+          defaultMode: 420
+          secretName: gatekeeper-webhook-server-cert
+      - name: tmp-volume
+        emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: gatekeeper.sh/operation
+                  operator: In
+                  values:
+                  - webhook
+              topologyKey: kubernetes.io/hostname
+      nodeSelector:
+        kubernetes.io/os: linux
+
+---
+# =============================================================================
+# CONSTRAINT TEMPLATES (SECURITY POLICIES)
+# =============================================================================
+
+# Require Security Context
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiresecuritycontext
+  labels:
+    policy-category: security
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequireSecurityContext
+      validation:
+        type: object
+        properties:
+          requireNonRoot:
+            type: boolean
+          requireReadOnlyRootFilesystem:
+            type: boolean
+          requireDropAllCapabilities:
+            type: boolean
+          forbidPrivilegeEscalation:
+            type: boolean
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiresecuritycontext
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          not container.securityContext.runAsNonRoot
+          input.parameters.requireNonRoot
+          msg := sprintf("Container '%s' must run as non-root user", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          not container.securityContext.readOnlyRootFilesystem
+          input.parameters.requireReadOnlyRootFilesystem
+          msg := sprintf("Container '%s' must have read-only root filesystem", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          container.securityContext.allowPrivilegeEscalation
+          input.parameters.forbidPrivilegeEscalation
+          msg := sprintf("Container '%s' must not allow privilege escalation", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          not has_dropped_all_capabilities(container)
+          input.parameters.requireDropAllCapabilities
+          msg := sprintf("Container '%s' must drop all capabilities", [container.name])
+        }
+
+        has_dropped_all_capabilities(container) {
+          container.securityContext.capabilities.drop[_] == "ALL"
+        }
+
+---
+# Block Privileged Containers
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8sblockprivileged
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sBlockPrivileged
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8sblockprivileged
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          container.securityContext.privileged
+          msg := sprintf("Privileged containers are not allowed: %s", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          input.review.object.spec.securityContext.privileged
+          msg := "Privileged pods are not allowed"
+        }
+
+---
+# Require Resource Limits
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequireresourcelimits
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequireResourceLimits
+      validation:
+        type: object
+        properties:
+          requireCPULimit:
+            type: boolean
+          requireMemoryLimit:
+            type: boolean
+          requireEphemeralStorageLimit:
+            type: boolean
+          maxCPU:
+            type: string
+          maxMemory:
+            type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequireresourcelimits
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          not container.resources.limits.cpu
+          input.parameters.requireCPULimit
+          msg := sprintf("Container '%s' must have CPU limits", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          not container.resources.limits.memory
+          input.parameters.requireMemoryLimit
+          msg := sprintf("Container '%s' must have memory limits", [container.name])
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          not container.resources.limits["ephemeral-storage"]
+          input.parameters.requireEphemeralStorageLimit
+          msg := sprintf("Container '%s' must have ephemeral storage limits", [container.name])
+        }
+
+---
+# Block Host Network/PID/IPC
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8sblockhostresources
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sBlockHostResources
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8sblockhostresources
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          input.review.object.spec.hostNetwork
+          msg := "Pods cannot use host network"
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          input.review.object.spec.hostPID
+          msg := "Pods cannot use host PID namespace"
+        }
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          input.review.object.spec.hostIPC
+          msg := "Pods cannot use host IPC namespace"
+        }
+
+---
+# Require Labels
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequirelabels
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequireLabels
+      validation:
+        type: object
+        properties:
+          labels:
+            type: array
+            items:
+              type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequirelabels
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          required := input.parameters.labels
+          missing := required[_]
+          not input.review.object.metadata.labels[missing]
+          msg := sprintf("Missing required label: %s", [missing])
+        }
+
+---
+# Block Dangerous Capabilities
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8sblockdangerouscapabilities
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sBlockDangerousCapabilities
+      validation:
+        type: object
+        properties:
+          forbiddenCapabilities:
+            type: array
+            items:
+              type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8sblockdangerouscapabilities
+
+        violation[{"msg": msg}] {
+          input.review.kind.kind == "Pod"
+          container := input.review.object.spec.containers[_]
+          capability := container.securityContext.capabilities.add[_]
+          forbidden := input.parameters.forbiddenCapabilities[_]
+          capability == forbidden
+          msg := sprintf("Container '%s' cannot add forbidden capability: %s", [container.name, capability])
+        }
+
+---
+# =============================================================================
+# CONSTRAINT INSTANCES (POLICY ENFORCEMENT)
+# =============================================================================
+
+# Enforce Security Context in Production
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequireSecurityContext
+metadata:
+  name: production-security-context
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    namespaces: ["production", "staging"]
+  parameters:
+    requireNonRoot: true
+    requireReadOnlyRootFilesystem: true
+    requireDropAllCapabilities: true
+    forbidPrivilegeEscalation: true
+
+---
+# Block Privileged Containers
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sBlockPrivileged
+metadata:
+  name: block-privileged-containers
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    excludedNamespaces: ["kube-system", "gatekeeper-system", "falco-system"]
+
+---
+# Require Resource Limits
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequireResourceLimits
+metadata:
+  name: production-resource-limits
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    namespaces: ["production"]
+  parameters:
+    requireCPULimit: true
+    requireMemoryLimit: true
+    requireEphemeralStorageLimit: true
+
+---
+# Block Host Resources
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sBlockHostResources
+metadata:
+  name: block-host-resources
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    excludedNamespaces: ["kube-system", "monitoring", "falco-system"]
+
+---
+# Require Security Labels
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequireLabels
+metadata:
+  name: production-security-labels
+spec:
+  enforcementAction: warn
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    namespaces: ["production"]
+  parameters:
+    labels:
+    - "security-level"
+    - "environment"
+    - "app"
+
+---
+# Block Dangerous Capabilities
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sBlockDangerousCapabilities
+metadata:
+  name: block-dangerous-capabilities
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    excludedNamespaces: ["kube-system"]
+  parameters:
+    forbiddenCapabilities:
+    - "SYS_ADMIN"
+    - "NET_ADMIN"
+    - "SYS_TIME"
+    - "NET_RAW"
+    - "SYS_MODULE"
+    - "DAC_READ_SEARCH"
+    - "DAC_OVERRIDE"
+    - "FOWNER"
+    - "FSETID"
+    - "SETGID"
+    - "SETUID"
+    - "LINUX_IMMUTABLE"
+    - "NET_BIND_SERVICE"
+    - "NET_BROADCAST"
+    - "IPC_LOCK"
+    - "IPC_OWNER"
+    - "SYS_CHROOT"
+    - "SYS_PTRACE"
+    - "SYS_PACCT"
+    - "SYS_BOOT"
+    - "SYS_NICE"
+    - "SYS_RESOURCE"
+    - "SYS_TTY_CONFIG"
+    - "MKNOD"
+    - "LEASE"
+    - "AUDIT_WRITE"
+    - "AUDIT_CONTROL"
+    - "SETFCAP"
+    - "MAC_OVERRIDE"
+    - "MAC_ADMIN"
+    - "SYSLOG"
+    - "WAKE_ALARM"
+    - "BLOCK_SUSPEND"
+
+---
+# =============================================================================
+# VALIDATING ADMISSION WEBHOOK
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: security-admission-webhook-config
+  namespace: gatekeeper-system
+  labels:
+    component: admission-webhook
+data:
+  webhook-server.yaml: |
+    # Custom Security Admission Webhook Configuration
+    tls:
+      cert_file: /etc/certs/tls.crt
+      key_file: /etc/certs/tls.key
+      ca_file: /etc/certs/ca.crt
+
+    server:
+      port: 8443
+      health_port: 9090
+      metrics_port: 8888
+
+    policies:
+      # Image security policies
+      image_security:
+        require_signed_images: true
+        allowed_registries:
+          - "registry.company.com"
+          - "gcr.io/company-project"
+          - "us.gcr.io/company-project"
+        blocked_registries:
+          - "docker.io"
+          - "registry-1.docker.io"
+        require_digest: true
+        scan_images: true
+        max_severity: "medium"
+
+      # Network security policies
+      network_security:
+        require_network_policies: true
+        default_deny_all: true
+        allow_egress_to_dns: true
+        block_hostnetwork: true
+
+      # Storage security policies
+      storage_security:
+        block_hostpath: true
+        allowed_volume_types:
+          - configMap
+          - secret
+          - emptyDir
+          - persistentVolumeClaim
+          - projected
+          - downwardAPI
+        require_readonly_root: true
+
+      # Service account policies
+      serviceaccount_security:
+        block_default_sa: true
+        require_explicit_sa: true
+        block_automount_token: true
+
+---
+# =============================================================================
+# ADMISSION CONTROLLER RBAC
+# =============================================================================
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gatekeeper-admin
+  namespace: gatekeeper-system
+automountServiceAccountToken: true
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gatekeeper-manager-role
+rules:
+- apiGroups: ["*"]
+  resources: ["*"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["validatingadmissionconfigurations", "mutatingadmissionconfigurations"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["templates.gatekeeper.sh"]
+  resources: ["*"]
+  verbs: ["*"]
+- apiGroups: ["constraints.gatekeeper.sh"]
+  resources: ["*"]
+  verbs: ["*"]
+- apiGroups: ["config.gatekeeper.sh"]
+  resources: ["*"]
+  verbs: ["*"]
+- apiGroups: ["status.gatekeeper.sh"]
+  resources: ["*"]
+  verbs: ["*"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gatekeeper-manager-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gatekeeper-manager-role
+subjects:
+- kind: ServiceAccount
+  name: gatekeeper-admin
+  namespace: gatekeeper-system
+
+---
+# =============================================================================
+# WEBHOOK CONFIGURATION
+# =============================================================================
+
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionWebhook
+metadata:
+  name: gatekeeper-validating-webhook-configuration
+  labels:
+    gatekeeper.sh/system: "yes"
+webhooks:
+- name: validation.gatekeeper.sh
+  clientConfig:
+    service:
+      name: gatekeeper-webhook-service
+      namespace: gatekeeper-system
+      path: "/v1/admit"
+  rules:
+  - operations: ["CREATE", "UPDATE"]
+    apiGroups: ["*"]
+    apiVersions: ["*"]
+    resources: ["*"]
+  admissionReviewVersions: ["v1", "v1beta1"]
+  sideEffects: None
+  failurePolicy: Fail
+  namespaceSelector:
+    matchExpressions:
+    - key: admission.gatekeeper.sh/ignore
+      operator: DoesNotExist
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gatekeeper-webhook-service
+  namespace: gatekeeper-system
+spec:
+  ports:
+  - name: webhook-server
+    port: 443
+    targetPort: 8443
+  selector:
+    control-plane: controller-manager
+    gatekeeper.sh/operation: webhook
+
+---
+# =============================================================================
+# MUTATING ADMISSION WEBHOOK (SECURITY DEFAULTS)
+# =============================================================================
+
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionWebhook
+metadata:
+  name: gatekeeper-mutating-webhook-configuration
+  labels:
+    gatekeeper.sh/system: "yes"
+webhooks:
+- name: mutation.gatekeeper.sh
+  clientConfig:
+    service:
+      name: gatekeeper-webhook-service
+      namespace: gatekeeper-system
+      path: "/v1/mutate"
+  rules:
+  - operations: ["CREATE", "UPDATE"]
+    apiGroups: [""]
+    apiVersions: ["v1"]
+    resources: ["pods"]
+  admissionReviewVersions: ["v1"]
+  sideEffects: None
+  failurePolicy: Fail
+  namespaceSelector:
+    matchExpressions:
+    - key: admission.gatekeeper.sh/ignore
+      operator: DoesNotExist
+
+---
+# =============================================================================
+# MONITORING AND ALERTING
+# =============================================================================
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: gatekeeper-controller-manager-metrics-service
+  namespace: gatekeeper-system
+  labels:
+    component: controller-manager
+spec:
+  ports:
+  - name: https
+    port: 8443
+    targetPort: 8443
+  - name: metrics
+    port: 8888
+    targetPort: 8888
+  selector:
+    control-plane: controller-manager
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gatekeeper-violations-config
+  namespace: gatekeeper-system
+  labels:
+    component: monitoring
+data:
+  prometheus-rules.yaml: |
+    groups:
+    - name: gatekeeper.rules
+      rules:
+      - alert: GatekeeperViolations
+        expr: increase(gatekeeper_violations_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gatekeeper policy violations detected"
+          description: "{{ $value }} policy violations in the last 5 minutes"
+
+      - alert: GatekeeperDown
+        expr: up{job="gatekeeper-controller-manager"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gatekeeper controller is down"
+          description: "Gatekeeper admission controller has been down for more than 5 minutes"
+
+      - alert: GatekeeperHighLatency
+        expr: histogram_quantile(0.95, rate(gatekeeper_request_duration_seconds_bucket[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High latency in Gatekeeper admission controller"
+          description: "95th percentile latency is {{ $value }} seconds"
+
+---
+# =============================================================================
+# COMPLIANCE AND AUDIT CONFIGURATION
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gatekeeper-audit-config
+  namespace: gatekeeper-system
+  labels:
+    component: audit
+data:
+  audit-config.yaml: |
+    # Gatekeeper Audit Configuration
+    audit:
+      # Audit interval
+      audit_interval: 60s
+
+      # Audit scope
+      audit_from_cache: true
+      audit_chunk_size: 500
+
+      # Violation tracking
+      violation_limit: 20
+      audit_events_involved_namespace: true
+
+      # Compliance reporting
+      compliance_reports:
+        cis_kubernetes:
+          enabled: true
+          schedule: "0 6 * * *"  # Daily at 6 AM
+        nsa_cisa:
+          enabled: true
+          schedule: "0 8 * * *"  # Daily at 8 AM
+        custom_enterprise:
+          enabled: true
+          schedule: "0 10 * * *"  # Daily at 10 AM
+
+      # Alert destinations
+      alert_destinations:
+        webhook:
+          url: "https://alerts.company.com/webhook"
+          secret_name: "alert-webhook-secret"
+        email:
+          smtp_server: "smtp.company.com"
+          recipients:
+            - "security-team@company.com"
+            - "sre-team@company.com"
+
+---
+# =============================================================================
+# EMERGENCY BYPASS CONFIGURATION
+# =============================================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gatekeeper-emergency-config
+  namespace: gatekeeper-system
+  labels:
+    component: emergency
+    emergency: "true"
+data:
+  emergency-bypass.yaml: |
+    # Emergency Bypass Configuration
+    emergency:
+      # Emergency bypass annotation
+      bypass_annotation: "admission.gatekeeper.sh/emergency-bypass"
+
+      # Emergency approval requirements
+      approval:
+        required_approvers: 2
+        approver_roles:
+          - "security-admin"
+          - "cluster-admin"
+        approval_timeout: "1h"
+
+      # Emergency audit
+      audit:
+        log_all_bypasses: true
+        alert_on_bypass: true
+        require_justification: true
+
+      # Time-limited bypass
+      time_limits:
+        max_duration: "24h"
+        auto_revoke: true
+        renewal_required: true

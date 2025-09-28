@@ -1,0 +1,533 @@
+# Enterprise Falco Rules for Kubernetes Security
+# Comprehensive runtime security monitoring for production environments
+# Covers CIS Kubernetes Benchmark, NSA/CISA guidelines, and enterprise threats
+
+# =============================================================================
+# CONTAINER RUNTIME SECURITY
+# =============================================================================
+
+- rule: Privileged Container Spawned
+  desc: Detect privileged containers being created (CIS 5.1.1)
+  condition: >
+    container and
+    k8s_audit and
+    ka.verb=create and
+    ka.target.resource=pods and
+    ka.req.pod.containers.securityContext.privileged=true
+  output: >
+    Privileged container created (user=%ka.user.name verb=%ka.verb
+    pod=%ka.req.pod.name ns=%ka.target.namespace
+    image=%ka.req.pod.containers.image reason=%ka.reason.reason)
+  priority: CRITICAL
+  tags: [k8s_audit, container, security, cis_5_1_1]
+
+- rule: Container with Dangerous Capabilities
+  desc: Detect containers with dangerous capabilities (CIS 5.1.3)
+  condition: >
+    container and
+    k8s_audit and
+    ka.verb=create and
+    ka.target.resource=pods and
+    ka.req.pod.containers.securityContext.capabilities.add intersects (dangerous_capabilities)
+  output: >
+    Container with dangerous capabilities (user=%ka.user.name pod=%ka.req.pod.name
+    ns=%ka.target.namespace capabilities=%ka.req.pod.containers.securityContext.capabilities.add
+    image=%ka.req.pod.containers.image)
+  priority: HIGH
+  tags: [k8s_audit, container, capabilities, cis_5_1_3]
+
+- rule: Container Running as Root
+  desc: Detect containers running as root user (CIS 5.1.5)
+  condition: >
+    container and
+    k8s_audit and
+    ka.verb=create and
+    ka.target.resource=pods and
+    (ka.req.pod.containers.securityContext.runAsUser=0 or
+     not ka.req.pod.containers.securityContext.runAsNonRoot=true)
+  output: >
+    Container running as root (user=%ka.user.name pod=%ka.req.pod.name
+    ns=%ka.target.namespace image=%ka.req.pod.containers.image
+    runAsUser=%ka.req.pod.containers.securityContext.runAsUser)
+  priority: HIGH
+  tags: [k8s_audit, container, root, cis_5_1_5]
+
+- rule: Container with Host Network
+  desc: Detect pods created with host network access (CIS 5.1.4)
+  condition: >
+    k8s_audit and
+    ka.verb=create and
+    ka.target.resource=pods and
+    ka.req.pod.hostNetwork=true
+  output: >
+    Pod created with host network (user=%ka.user.name pod=%ka.req.pod.name
+    ns=%ka.target.namespace image=%ka.req.pod.containers.image)
+  priority: CRITICAL
+  tags: [k8s_audit, network, host_network, cis_5_1_4]
+
+- rule: Container with Host PID
+  desc: Detect pods created with host PID namespace (CIS 5.1.2)
+  condition: >
+    k8s_audit and
+    ka.verb=create and
+    ka.target.resource=pods and
+    ka.req.pod.hostPID=true
+  output: >
+    Pod created with host PID namespace (user=%ka.user.name pod=%ka.req.pod.name
+    ns=%ka.target.namespace image=%ka.req.pod.containers.image)
+  priority: CRITICAL
+  tags: [k8s_audit, host_pid, cis_5_1_2]
+
+- rule: Container with Host IPC
+  desc: Detect pods created with host IPC namespace (CIS 5.1.2)
+  condition: >
+    k8s_audit and
+    ka.verb=create and
+    ka.target.resource=pods and
+    ka.req.pod.hostIPC=true
+  output: >
+    Pod created with host IPC namespace (user=%ka.user.name pod=%ka.req.pod.name
+    ns=%ka.target.namespace image=%ka.req.pod.containers.image)
+  priority: CRITICAL
+  tags: [k8s_audit, host_ipc, cis_5_1_2]
+
+- rule: Container with Sensitive Host Mounts
+  desc: Detect containers with sensitive host path mounts (CIS 5.1.6)
+  condition: >
+    k8s_audit and
+    ka.verb=create and
+    ka.target.resource=pods and
+    ka.req.pod.volumes.hostPath.path intersects (sensitive_host_paths)
+  output: >
+    Pod with sensitive host mount (user=%ka.user.name pod=%ka.req.pod.name
+    ns=%ka.target.namespace hostPath=%ka.req.pod.volumes.hostPath.path
+    image=%ka.req.pod.containers.image)
+  priority: HIGH
+  tags: [k8s_audit, host_mount, cis_5_1_6]
+
+# =============================================================================
+# PROCESS AND COMMAND EXECUTION
+# =============================================================================
+
+- rule: Container Drift Detected
+  desc: Detect when a process not in a container image is launched
+  condition: >
+    spawned_process and
+    container and
+    not container_entrypoint and
+    not user_expected_terminal_shell_in_container_processes and
+    proc.pname exists and
+    not runc_writing_exec_fifo and
+    not runc_writing_var_lib_docker and
+    not user_container_drift_processes and
+    not allowed_container_processes
+  output: >
+    Container drift detected (user=%user.name command=%proc.cmdline
+    pid=%proc.pid ppid=%proc.ppid container_id=%container.id
+    image=%container.image.repository namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: ERROR
+  tags: [container, drift, runtime]
+
+- rule: Suspicious Shell Execution in Container
+  desc: Detect interactive shell spawned in production containers
+  condition: >
+    spawned_process and
+    container and
+    shell_procs and
+    proc.tty != 0 and
+    container_entrypoint and
+    not user_expected_terminal_shell_in_container_processes and
+    not k8s.ns.name in (dev_namespaces) and
+    not container.image.repository in (debug_images)
+  output: >
+    Interactive shell spawned in container (user=%user.name shell=%proc.name
+    command=%proc.cmdline pid=%proc.pid container_id=%container.id
+    image=%container.image.repository namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: WARNING
+  tags: [container, shell, interactive]
+
+- rule: Suspicious Process Execution
+  desc: Detect execution of suspicious processes in containers
+  condition: >
+    spawned_process and
+    container and
+    proc.name in (suspicious_processes)
+  output: >
+    Suspicious process executed (user=%user.name process=%proc.name
+    command=%proc.cmdline pid=%proc.pid container_id=%container.id
+    image=%container.image.repository namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: HIGH
+  tags: [container, process, suspicious]
+
+- rule: Cryptocurrency Mining Process
+  desc: Detect cryptocurrency mining processes
+  condition: >
+    spawned_process and
+    (proc.name in (crypto_miners) or
+     proc.cmdline contains "mining" or
+     proc.cmdline contains "xmrig" or
+     proc.cmdline contains "stratum")
+  output: >
+    Cryptocurrency mining detected (user=%user.name process=%proc.name
+    command=%proc.cmdline pid=%proc.pid container_id=%container.id
+    image=%container.image.repository namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: CRITICAL
+  tags: [container, mining, malware]
+
+# =============================================================================
+# NETWORK SECURITY
+# =============================================================================
+
+- rule: Suspicious Outbound Network Connection
+  desc: Detect outbound connections to suspicious destinations
+  condition: >
+    outbound and
+    (fd.sip.name in (suspicious_domains) or
+     fd.rip in (suspicious_ips) or
+     fd.sport in (suspicious_ports))
+  output: >
+    Suspicious outbound connection (user=%user.name process=%proc.name
+    command=%proc.cmdline connection=%fd.name proto=%fd.l4proto
+    container_id=%container.id image=%container.image.repository
+    namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: HIGH
+  tags: [network, suspicious, outbound]
+
+- rule: Unexpected Inbound Connection
+  desc: Detect unexpected inbound connections to containers
+  condition: >
+    inbound and
+    container and
+    not fd.sport in (expected_inbound_ports) and
+    not proc.name in (network_services)
+  output: >
+    Unexpected inbound connection (user=%user.name process=%proc.name
+    connection=%fd.name proto=%fd.l4proto sport=%fd.sport dport=%fd.dport
+    container_id=%container.id image=%container.image.repository
+    namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: WARNING
+  tags: [network, inbound, unexpected]
+
+- rule: Container Communicating with C2 Server
+  desc: Detect container communication with known C2 servers
+  condition: >
+    outbound and
+    container and
+    (fd.sip.name in (known_c2_domains) or
+     fd.rip in (known_c2_ips))
+  output: >
+    Container communicating with C2 server (user=%user.name process=%proc.name
+    connection=%fd.name container_id=%container.id image=%container.image.repository
+    namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: CRITICAL
+  tags: [network, c2, malware]
+
+# =============================================================================
+# FILESYSTEM SECURITY
+# =============================================================================
+
+- rule: Sensitive File Access
+  desc: Detect access to sensitive files in containers
+  condition: >
+    open_read and
+    container and
+    fd.name in (sensitive_files)
+  output: >
+    Sensitive file accessed (user=%user.name process=%proc.name
+    file=%fd.name container_id=%container.id image=%container.image.repository
+    namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: WARNING
+  tags: [filesystem, sensitive]
+
+- rule: Container Filesystem Modification
+  desc: Detect modifications to sensitive container filesystem locations
+  condition: >
+    open_write and
+    container and
+    (fd.name startswith /etc/ or
+     fd.name startswith /usr/bin/ or
+     fd.name startswith /usr/sbin/ or
+     fd.name startswith /bin/ or
+     fd.name startswith /sbin/) and
+    not proc.name in (allowed_filesystem_writers)
+  output: >
+    Sensitive filesystem modification (user=%user.name process=%proc.name
+    file=%fd.name container_id=%container.id image=%container.image.repository
+    namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: HIGH
+  tags: [filesystem, modification, container]
+
+- rule: SSH Key Access
+  desc: Detect access to SSH private keys
+  condition: >
+    open_read and
+    (fd.name contains "id_rsa" or
+     fd.name contains "id_dsa" or
+     fd.name contains "id_ecdsa" or
+     fd.name contains "id_ed25519" or
+     fd.filename endswith ".pem")
+  output: >
+    SSH key accessed (user=%user.name process=%proc.name
+    file=%fd.name container_id=%container.id image=%container.image.repository
+    namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: HIGH
+  tags: [filesystem, ssh, keys]
+
+# =============================================================================
+# KUBERNETES API SECURITY
+# =============================================================================
+
+- rule: K8s Secret Access
+  desc: Detect access to Kubernetes secrets (CIS 5.4.1)
+  condition: >
+    k8s_audit and
+    ka.verb in (get, list, watch) and
+    ka.target.resource=secrets and
+    not ka.user.name in (allowed_secret_readers) and
+    not ka.user.name startswith "system:serviceaccount:kube-system:"
+  output: >
+    Kubernetes secret accessed (user=%ka.user.name verb=%ka.verb
+    secret=%ka.target.name ns=%ka.target.namespace reason=%ka.reason.reason)
+  priority: HIGH
+  tags: [k8s_audit, secrets, cis_5_4_1]
+
+- rule: K8s ConfigMap with Sensitive Data Access
+  desc: Detect access to ConfigMaps that might contain sensitive data
+  condition: >
+    k8s_audit and
+    ka.verb in (get, list, watch) and
+    ka.target.resource=configmaps and
+    (ka.target.name contains "secret" or
+     ka.target.name contains "password" or
+     ka.target.name contains "key" or
+     ka.target.name contains "token")
+  output: >
+    Sensitive ConfigMap accessed (user=%ka.user.name verb=%ka.verb
+    configmap=%ka.target.name ns=%ka.target.namespace)
+  priority: WARNING
+  tags: [k8s_audit, configmap, sensitive]
+
+- rule: K8s Admin Operations
+  desc: Detect administrative operations in Kubernetes
+  condition: >
+    k8s_audit and
+    ka.verb in (create, update, patch, delete) and
+    ka.target.resource in (clusterroles, clusterrolebindings, roles, rolebindings) and
+    not ka.user.name in (allowed_admin_users)
+  output: >
+    Kubernetes admin operation (user=%ka.user.name verb=%ka.verb
+    resource=%ka.target.resource name=%ka.target.name ns=%ka.target.namespace)
+  priority: HIGH
+  tags: [k8s_audit, admin, rbac]
+
+- rule: K8s Exec into Pod
+  desc: Detect kubectl exec operations
+  condition: >
+    k8s_audit and
+    ka.verb=create and
+    ka.target.subresource=exec and
+    ka.target.resource=pods
+  output: >
+    Kubectl exec into pod (user=%ka.user.name pod=%ka.target.name
+    ns=%ka.target.namespace command=%ka.req.containers.command)
+  priority: WARNING
+  tags: [k8s_audit, exec, access]
+
+- rule: K8s Port Forward
+  desc: Detect kubectl port-forward operations
+  condition: >
+    k8s_audit and
+    ka.verb=create and
+    ka.target.subresource=portforward and
+    ka.target.resource=pods
+  output: >
+    Kubectl port-forward (user=%ka.user.name pod=%ka.target.name
+    ns=%ka.target.namespace)
+  priority: WARNING
+  tags: [k8s_audit, portforward, access]
+
+# =============================================================================
+# SERVICE ACCOUNT AND RBAC VIOLATIONS
+# =============================================================================
+
+- rule: Service Account Token Access
+  desc: Detect unauthorized access to service account tokens
+  condition: >
+    open_read and
+    fd.name startswith /var/run/secrets/kubernetes.io/serviceaccount and
+    not proc.name in (allowed_sa_token_readers)
+  output: >
+    Service account token accessed (user=%user.name process=%proc.name
+    file=%fd.name container_id=%container.id image=%container.image.repository
+    namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: HIGH
+  tags: [serviceaccount, token, access]
+
+- rule: Unauthorized API Server Access
+  desc: Detect direct access to Kubernetes API server from containers
+  condition: >
+    outbound and
+    container and
+    (fd.sip.name="kubernetes.default.svc.cluster.local" or
+     fd.rip="10.96.0.1") and
+    not proc.name in (allowed_k8s_api_clients)
+  output: >
+    Unauthorized API server access (user=%user.name process=%proc.name
+    connection=%fd.name container_id=%container.id image=%container.image.repository
+    namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: HIGH
+  tags: [k8s_api, unauthorized, access]
+
+# =============================================================================
+# SECURITY SCANNING AND ENUMERATION
+# =============================================================================
+
+- rule: Network Scanning Activity
+  desc: Detect network scanning activities from containers
+  condition: >
+    outbound and
+    container and
+    (proc.name in (network_scanners) or
+     fd.sport_range in (ephemeral_ports) and
+     evt.rawres >= 0 and
+     evt.type=connect)
+  output: >
+    Network scanning detected (user=%user.name scanner=%proc.name
+    connection=%fd.name container_id=%container.id image=%container.image.repository
+    namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: HIGH
+  tags: [network, scanning, reconnaissance]
+
+- rule: Container Escape Attempt
+  desc: Detect potential container escape attempts
+  condition: >
+    spawned_process and
+    container and
+    (proc.args contains "docker" or
+     proc.args contains "runc" or
+     proc.args contains "ctr" or
+     proc.args contains "crictl" or
+     proc.cmdline contains "/proc/1/root" or
+     proc.cmdline contains "nsenter")
+  output: >
+    Container escape attempt (user=%user.name process=%proc.name
+    command=%proc.cmdline container_id=%container.id
+    image=%container.image.repository namespace=%k8s.ns.name pod=%k8s.pod.name)
+  priority: CRITICAL
+  tags: [container, escape, privilege_escalation]
+
+# =============================================================================
+# MACRO DEFINITIONS
+# =============================================================================
+
+- macro: dangerous_capabilities
+  condition: >
+    (SYS_ADMIN, NET_ADMIN, SYS_TIME, SYS_MODULE, SYS_RAWIO, SYS_PTRACE,
+     SYS_BOOT, MAC_ADMIN, MAC_OVERRIDE, DAC_OVERRIDE, DAC_READ_SEARCH)
+
+- macro: suspicious_domains
+  condition: >
+    (fd.sip.name contains ".onion" or
+     fd.sip.name contains "tor2web" or
+     fd.sip.name contains "darkweb" or
+     fd.sip.name contains "tempmail" or
+     fd.sip.name contains "10minutemail" or
+     fd.sip.name contains "mailinator" or
+     fd.sip.name rlike ".*\\.tk$" or
+     fd.sip.name rlike ".*\\.ml$")
+
+- macro: suspicious_ips
+  condition: >
+    (fd.rip="0.0.0.0" or
+     fd.rip startswith "169.254." or
+     fd.rip startswith "224." or
+     fd.rip startswith "239.")
+
+- macro: suspicious_ports
+  condition: >
+    (fd.sport in (4444, 5555, 6666, 7777, 8888, 9999, 31337, 54321))
+
+- macro: allowed_secret_readers
+  condition: >
+    (ka.user.name in (system:serviceaccount:kube-system:generic-garbage-collector,
+                      system:serviceaccount:kube-system:attachdetach-controller,
+                      system:serviceaccount:kube-system:certificate-controller))
+
+- macro: allowed_admin_users
+  condition: >
+    (ka.user.name in (system:admin, kubernetes-admin) or
+     ka.user.name startswith "system:serviceaccount:kube-system:")
+
+- macro: allowed_container_processes
+  condition: >
+    (proc.name in (kubelet, containerd, dockerd, containerd-shim, runc))
+
+- macro: allowed_filesystem_writers
+  condition: >
+    (proc.name in (dpkg, rpm, yum, apt-get, systemd, installer, setup))
+
+- macro: allowed_sa_token_readers
+  condition: >
+    (proc.name in (kubelet, kubectl, prometheus, grafana, fluentd))
+
+- macro: allowed_k8s_api_clients
+  condition: >
+    (proc.name in (kubelet, kube-proxy, kubectl, prometheus, grafana))
+
+- macro: network_services
+  condition: >
+    (proc.name in (nginx, apache2, httpd, sshd, node, java, python, go))
+
+- macro: shell_procs
+  condition: >
+    (proc.name in (ash, bash, csh, ksh, sh, tcsh, zsh, dash))
+
+- macro: user_expected_terminal_shell_in_container_processes
+  condition: >
+    (never_true)
+
+- macro: user_container_drift_processes
+  condition: >
+    (proc.name in (sh, bash, dash, zsh) and proc.args contains "-c")
+
+- macro: dev_namespaces
+  condition: >
+    (k8s.ns.name in (default, development, dev, test, staging))
+
+# =============================================================================
+# LIST DEFINITIONS
+# =============================================================================
+
+- list: sensitive_host_paths
+  items: [/proc, /sys, /dev, /host, /var/run/docker.sock, /var/lib/docker,
+          /var/run/crio, /run/containerd, /etc/kubernetes, /etc/docker]
+
+- list: sensitive_files
+  items: [/etc/passwd, /etc/shadow, /etc/sudoers, /etc/ssh/sshd_config,
+          /root/.ssh/id_rsa, /home/*/.ssh/id_rsa, /etc/kubernetes/admin.conf]
+
+- list: suspicious_processes
+  items: [nc, netcat, ncat, socat, nmap, masscan, zmap, nikto, sqlmap,
+          metasploit, msfconsole, beef, burpsuite, dirb, gobuster]
+
+- list: crypto_miners
+  items: [xmrig, cpuminer, cgminer, bfgminer, sgminer, claymore, ethminer,
+          monero-wallet-cli, zcash-cli]
+
+- list: network_scanners
+  items: [nmap, masscan, zmap, unicornscan, hping3, ping, traceroute, telnet]
+
+- list: known_c2_domains
+  items: ["malicious-domain.com", "evil-server.net", "c2-server.org"]
+
+- list: known_c2_ips
+  items: ["192.168.1.100", "10.0.0.100", "172.16.0.100"]
+
+- list: expected_inbound_ports
+  items: [80, 443, 8080, 8443, 9090, 3000, 5432, 3306, 6379, 27017]
+
+- list: ephemeral_ports
+  items: [32768-65535]
+
+- list: debug_images
+  items: [busybox, alpine, ubuntu, debian, centos, debug, troubleshoot]
